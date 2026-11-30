@@ -1,0 +1,233 @@
+<div align="center">
+  <img src="public/logo.png" width="96" alt="AlphaForge logo" />
+  <h1>AlphaForge</h1>
+  <p><strong>Lossless local anime background removal &amp; byte-lossless metadata stripping — on your own PC.</strong></p>
+  <p>Portable Windows x64 · Powered by ToonOut (Vulkan GPU &amp; CPU) · Zero Python</p>
+
+  <p>
+    <a href="https://github.com/AithaEzio/AlphaForge/releases/latest">
+      <img src="https://img.shields.io/badge/download-AlphaForge_v1.0.0-8B5CF6?style=for-the-badge" alt="Download AlphaForge v1.0.0" />
+    </a>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?style=flat-square" alt="Windows 10 | 11 x64" />
+    <img src="https://img.shields.io/badge/stack-Tauri_2_%2B_Rust_%2B_Svelte_5-F97316?style=flat-square" alt="Tauri 2 + Rust + Svelte 5" />
+    <img src="https://img.shields.io/badge/version-1.0.0-8B5CF6?style=flat-square" alt="Version 1.0.0" />
+    <img src="https://img.shields.io/badge/portable_zip-~4.7_MB-10B981?style=flat-square" alt="Portable ZIP ~4.7 MB" />
+    <img src="https://img.shields.io/badge/licence-MIT-22C55E?style=flat-square" alt="MIT License" />
+  </p>
+
+  <p>
+    <a href="#get-started"><strong>Get started</strong></a> ·
+    <a href="#features">Features</a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#what-do-i-need">Requirements</a> ·
+    <a href="#keyboard-shortcuts">Shortcuts</a> ·
+    <a href="#under-the-hood">Under the hood</a>
+  </p>
+
+  <img src="docs/media/hero-cutout-studio.png" width="100%" alt="AlphaForge Cutout Studio showing lossless transparent anime cutout on checkerboard with Auto Cleanup & Edge Quality controls" />
+</div>
+
+---
+
+**AlphaForge** is a fast, portable Windows desktop studio built specifically for anime illustrations, CircleStone Anima / ComfyUI renders, and clean transparent exports. It runs **ToonOut (`BiRefNet-ToonOut-F16.gguf`)** locally through **`Acly/vision.cpp`** (Vulkan GPU on NVIDIA, AMD, and Intel with automatic CPU fallback) — **zero Python, zero PyTorch, and zero cloud uploads**.
+
+Deep opaque subject pixels (`alpha == 255`) are preserved **100% bit-exact**, semi-transparent hair and linework fringes are decontaminated in **Linear Light**, and a built-in **Metadata Only** mode strips ComfyUI prompts, workflows, EXIF, and XMP chunks at the container level without ever decoding or re-encoding image pixels.
+
+---
+
+## Get started
+
+1. Download **`AlphaForge-1.0.0-Windows-x64.zip`** from the [latest release](https://github.com/AithaEzio/AlphaForge/releases/latest) *(pick the `Windows-x64.zip` package, not GitHub's `Source code` archive)*.
+2. Extract the ZIP into a writable folder of your choice (e.g., `D:\Apps\AlphaForge\`) and keep the folder contents together.
+3. Run **`AlphaForge.exe`**.
+   - **Metadata Only** mode works immediately with **zero extra downloads**.
+   - For AI background removal, click **Setup Engine** in the top bar (`Settings → Engine`) and click **Set up ToonOut Engine** to download and SHA-256 verify the native runtime (~15 MB) and ToonOut GGUF model (~420 MiB), or import local copies offline.
+4. Drop images, drop an entire folder, or press `Ctrl+V` to paste from clipboard.
+
+---
+
+## Features
+
+### Three Operation Modes (Single & Batch)
+- **Remove BG:** Runs local ToonOut anime background removal while preserving ComfyUI / A1111 prompt & workflow chunks (unless Strip Metadata is enabled in Output).
+- **BG + Strip Meta:** Removes both the background and all prompt, workflow, EXIF, and XMP metadata chunks in one pass.
+- **Metadata Only (Byte-Lossless):** Skips AI entirely and removes `tEXt`/`iTXt`/`zTXt`/`eXIf` (PNG), `APP1`/`APP13`/`COM` (JPG), and `EXIF`/`XMP` (WebP) at the container level — **pixel streams (`IDAT` / DCT / VP8L) are never decoded or re-encoded** (`< 2 ms` per image).
+
+### 100% Lossless Subject Interior & Linear-Light Edge Quality
+- **Bit-Exact Subject Core:** Deep opaque subject pixels (`alpha == 255`) copy verbatim from the original RGB.
+- **Linear-Light Defringing & Halo Killer v3:** Pure-Rust Edge-Band Fast Guided Filter upsampling, Linear-Light Forte 2021 Blur-Fusion color decontamination, Halo Killer v3, and Smart Color Edge Choke strip colored/dark-brown hair rims while **Dual-Space + Dark-Luma Ink Protection** keeps authentic black anime outlines intact.
+- **Automatic Cleanup Defaults:** **Clean Haze (`3%`)** crushes faint background ghosts to exact `0` and snaps solid interiors to `255`; **Remove Stray Islands (`< 0.3%`)** drops tiny disconnected specks automatically.
+
+### Refine Studio — 8-Tool Manual Selection & Edge Finishing Suite
+Enter **Refine Studio (`R`)** anytime after a cutout to work in a distraction-free manual editing workspace with **Dirty-Rect XOR-RLE Undo/Redo (`Ctrl+Z` / `Ctrl+Y`)**, **Original Ghost Fade**, live **Framing & Background** preview, per-slider `[↺]` reset icons, and transactional **`Apply & Return`** vs **`Discard`** rollback:
+
+- **Selection Row:** `Pan (H)`, `Brush (B)`, **Oklab Magic Wand (`W`)** (click or drag left/right for live tolerance + **Expand / Choke**, **Edge Feather**, and **Smart Hair / Edge Unmix**), Geodesic **Quick Selection (`Q`)** that snaps to anime ink lines, and **Object Selection (`O`)** (Box or Lasso with instant CPU GrabCut or zoomed 1024×1024 **ToonOut AI Re-Cut**).
+- **Edge Finishing Row:**
+  - **Soften Edge Brush (`U`):** Boundary-targeted separable Gaussian softener (keeps solid interior 100% lossless) + optional **Smooth Jagged Staircase AA**.
+  - **Refine Edge Brush (`G`):** Photoshop-style 8-ray Linear-RGB local hair matting + 5×5 neighborhood consensus + ROI Guided Filter.
+  - **Defringe Brush (`D`):** Local Linear-RGB background unmix eraser with **Auto**, **Click Seed**, and **Detected BG Swatch** sampling + discontiguous pocket support.
+- **One-Click Cleanup:** Auto-detected background color swatches, **Soften Cut Edges** (anti-aliases crisp manual cuts in one undoable click), and **Keep Main Subject Only**.
+
+### Export Formats, Transparent Clipboard, History & Batch Queue
+- **Import:** `.png`, `.jpg` / `.jpeg`, `.webp` (files, recursive folders, drag-and-drop, clipboard `Ctrl+V`).
+- **Export:**
+  - **`.png`** — 32-bit Lossless (`Fast` or `Smallest oxipng --alpha`) with optional ICC/metadata preservation.
+  - **`.webp`** — 32-bit Lossless RGBA.
+  - **`.jpg`** — High-quality JPEG with an explicit **White-BG alpha warning** and clean `#FFFFFF` (or custom color) flattening — never black.
+  - **`.psd`** — Pure-Rust **Non-Destructive Masked PSD** (untouched original RGB layer + editable User Layer Mask for Photoshop, Clip Studio Paint, Krita, and Affinity Photo).
+  - Optional companion grayscale **`_mask.png`**.
+- **Windows Transparent Clipboard (`Ctrl+C`):** Writes multi-format clipboard data (registered PNG stream + file drop + white-matted DIB fallback) so pasting into Discord, Photoshop, or Clip Studio Paint keeps real transparency.
+- **Local Session History:** Automatically saves restorable cutout sessions locally in `data/sessions/` with category tabs (`All`, `Cutouts`, `Refined`, `Metadata`), search, and instant restore without re-running AI.
+- **Batch Filmstrip:** Mirror folder structures, Pause / Resume / Cancel, Retry Failed Only, and tweak individual items before re-exporting.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/refine-studio.png" width="100%" alt="AlphaForge Refine Studio with 4x2 Selection and Edge Finishing tools" />
+      <br />
+      <strong>Refine Studio — 4×2 Selection &amp; Edge Finishing Tools</strong>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/metadata-stripper.png" width="100%" alt="AlphaForge Metadata Only mode and ComfyUI chunk inspector" />
+      <br />
+      <strong>Byte-Lossless Metadata Stripper &amp; Chunk Inspector</strong>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/media/history-drawer.png" width="52%" alt="AlphaForge Local Session History drawer with category tabs and search" />
+      <br />
+      <strong>Persistent Local Session History (Instant Restore, Zero AI Re-Run)</strong>
+    </td>
+  </tr>
+</table>
+
+### Themes
+
+<table>
+  <tr>
+    <td width="33.3%" align="center">
+      <img src="docs/media/theme-dark.png" width="100%" alt="AlphaForge Dark theme" />
+      <br />
+      <strong>Dark</strong>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="docs/media/theme-neon.png" width="100%" alt="AlphaForge Neon theme" />
+      <br />
+      <strong>Neon</strong>
+    </td>
+    <td width="33.3%" align="center">
+      <img src="docs/media/theme-light.png" width="100%" alt="AlphaForge Light theme" />
+      <br />
+      <strong>Light</strong>
+    </td>
+  </tr>
+</table>
+
+---
+
+## What do I need?
+
+| Use | Requirements |
+| :--- | :--- |
+| **Operating System** | Windows 10 or Windows 11 (64-bit, with WebView2 Runtime — pre-installed on Windows 11) |
+| **Metadata Only Mode** | Any 64-bit Windows PC (no GPU, no extra downloads) |
+| **AI Background Removal** | Any Vulkan-capable GPU (NVIDIA, AMD, or Intel — ~150–210 ms/image on RTX GPUs) or multi-core CPU fallback |
+| **VRAM / Memory** | ~1.2 GB VRAM while active; **0 MB VRAM** after idle auto-unload (default `60 s`, reloads in `< 100 ms`) |
+
+### Optional Verified Engine Downloads (via `Settings → Engine`)
+
+| Component | Source | Approximate Size | Verification |
+| :--- | :--- | :--- | :--- |
+| **vision.cpp Runtime (`v0.3.0`)** | `Acly/vision.cpp` | `14.75 MB` | Strict SHA-256 + resumable HTTP Range |
+| **ToonOut Model (`BiRefNet-ToonOut-F16.gguf`)** | `Acly/BiRefNet-toonout-GGUF` | `420 MiB` | Strict SHA-256 + offline local import |
+
+---
+
+## Your work stays local
+
+- **Portable Layout:** Everything stays inside your extracted AlphaForge folder (`data/`, `models/`, `runtime/visioncpp/`, `logs/`, `temp/`). Nothing is uploaded to any server; downloads only fetch the verified engine components when you click **Set up ToonOut Engine**.
+- **Windows SmartScreen:** `AlphaForge.exe` is an unsigned independent open-source binary, so Windows SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** (or build directly from source below).
+- **Verifying a release download:** Compare the SHA-256 hash against the `.sha256` file attached to the release:
+
+```powershell
+Get-FileHash .\AlphaForge-1.0.0-Windows-x64.zip -Algorithm SHA256
+```
+
+---
+
+## Keyboard shortcuts
+
+| Context | Shortcuts |
+| :--- | :--- |
+| **Files & Export** | `Ctrl+O` Open images · `Ctrl+Shift+O` Open folder · `Ctrl+V` Paste · `Ctrl+N` New workspace · `Ctrl+Enter` Process · `Ctrl+S` Quick Save · `Ctrl+C` Copy transparent PNG |
+| **Inspection** | `S` Split slider · Hold `Space` Flash original · `L` 400% Loupe · `1`/`2` Dark/Light checkerboard · `A` On Black · `B` *(Studio)* On White · `C` Grayscale mask · `V` Ruby overlay · `F` Cycle backdrop · `Ctrl+0` Fit · `Ctrl+1` 100% |
+| **Refine Studio** | `R` Enter / Apply Refine Studio · `Ctrl+Z` Undo · `Ctrl+Y` / `Ctrl+Shift+Z` Redo · `H` Pan · `B` Brush · `W` Magic Wand · `Q` Quick Select · `O` Object Select · `U` Soften Edge · `G` Refine Edge · `D` Defringe Brush · `K` Keep · `E` Erase · Hold `Alt` Flip Keep ↔ Erase · `[` / `]` Brush size · `Esc` Pan / Close |
+
+---
+
+## Under the hood
+
+<details>
+<summary><strong>Architecture, Linear-Light Matting &amp; Verification Details</strong></summary>
+
+- **Zero-Python Dynamic Inference (`src-tauri/src/engine/vision_cpp.rs`):** Loads `visioncpp.dll` dynamically via `libloading` behind an `InferenceBackend` trait, with DXGI hardware GPU enumeration (`dxgi.dll`) and an automatic idle watchdog that unloads VRAM cleanly.
+- **Linear-Light Defringing &amp; Smart Choke (`oklab.rs`, `defringe.rs`, `refine.rs`):** Exact sRGB ↔ Linear-RGB LUTs power Forte 2021 Two-Pass Blur-Fusion, Halo Killer v3, and Smart Color Edge Choke. Dual-Space (`min(perp_lin, perp_srgb)`) + Dark-Luma ink protection prevents authentic black anime lineart from eroding while stripping muddy brown/navy rims around blonde hair and Magic Wand pockets.
+- **Refine Studio Brushes (`selection.rs`, `edge_brushes.rs`, `history.rs`):** All manual edits write to a base-referenced `i8` delta mask compressed with Dirty-Rect XOR-RLE in `MaskHistory` (and PackBits-RLE in `data/sessions/{id}/delta.rle`). Soften Edge uses boundary-targeted separable Gaussian + optional smoothed Chamfer SDF AA; Refine Edge uses 8-ray Linear-RGB Shared Local Sampling + 5×5 neighborhood consensus + ROI Fast Guided Filter; Object Selection pairs SNIC + GMM + Dinic GrabCut with optional zoomed ToonOut AI Re-Cut.
+- **Byte-Lossless Metadata Stripping (`metadata/mod.rs`):** Uses `img-parts` to strip PNG/JPG/WebP metadata chunks at the container boundary with unit-test-verified bit-exact `IDAT` preservation.
+- **Non-Destructive Masked PSD (`imaging/psd.rs`):** Pure-Rust PSD writer producing an untouched RGB `Subject` layer + editable User Layer Mask (`-2`) + PackBits RLE + ICC profile + merged composite, verified by an independent PSD parser in `cargo test`.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full module map.
+
+</details>
+
+---
+
+## Building & tests
+
+**Prerequisites:** Node.js 20+, Rust stable (`1.80+`), and Windows MSVC build tools.
+
+```powershell
+# Install frontend dependencies
+npm install
+
+# Type-check & run frontend unit tests (Vitest)
+npm run check
+npm test
+
+# Run Rust lints & full 38-test suite
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Build & package portable Windows x64 folder + release ZIP + SHA-256
+pwsh -NoProfile -File .\scripts\package-portable.ps1
+```
+
+---
+
+## Changelog
+
+See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
+
+---
+
+## Credits & License
+
+- **ToonOut** ([`MatteoKartoon/BiRefNet`](https://github.com/MatteoKartoon/BiRefNet) / `joelseytre/toonout`) — MIT
+- **vision.cpp &amp; BiRefNet-ToonOut-F16.gguf** ([`Acly/vision.cpp`](https://github.com/Acly/vision.cpp) / [`Acly/BiRefNet-toonout-GGUF`](https://huggingface.co/Acly/BiRefNet-toonout-GGUF)) — MIT
+- **Foreground Decontamination &amp; Guided Upsampling** inspired by Forte &amp; Pitié (2021) *Approximate Fast Foreground Colour Estimation* and He &amp; Sun *Fast Guided Filter*.
+
+Licensed under the **[MIT License](LICENSE)** — free to use, modify, and distribute with the copyright notice intact.
+
+---
+
+## Support the creator
+
+Made by **Aitha** &amp; AI. If AlphaForge helps your workflow, consider supporting Aitha on **[Ko-fi](https://ko-fi.com/aithaezio)** or exploring Aitha's other projects on **[GitHub](https://github.com/AithaEzio?tab=repositories)**.

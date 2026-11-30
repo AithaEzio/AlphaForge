@@ -1,0 +1,14 @@
+node_modules/
+dist/
+dist-portable/
+src-tauri/target/
+data/
+models/
+runtime/
+logs/
+temp/
+Ref/
+*.part
+*.part.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1 @@
+{"main":{"identifier":"main","description":"Local AlphaForge window, events, and native file dialogs.","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open","dialog:allow-save"]}}
