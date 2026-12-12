@@ -58,9 +58,9 @@
 </script>
 
 <header class="topbar">
-  <div class="brand" use:tooltip={'AlphaForge · Lossless local anime background removal & metadata stripping'}>
+  <div class="brand" use:tooltip={'AlphaForge · Lossless local AI anime background removal & metadata stripping'}>
     <img src="/logo.png" alt="AlphaForge" />
-    <span>Alpha<b>Forge</b><small>LOCAL ANIME MATTING</small></span>
+    <span>Alpha<b>Forge</b><small>LOCAL AI MATTING</small></span>
   </div>
 
   <div class="file-actions">
@@ -68,7 +68,7 @@
       class="header-button"
       disabled={busy}
       onclick={onopenfiles}
-      use:tooltip={'Open one or more .png, .jpg, or .webp images · Ctrl+O'}
+      use:tooltip={'Open PNG, JPG, WebP, BMP, or TIFF images · Ctrl+O'}
     >
       <ImagePlus size={15} /> Open
     </button>
@@ -76,7 +76,7 @@
       class="header-button subtle"
       disabled={busy}
       onclick={onopenfolder}
-      use:tooltip={'Import an entire folder (scans subfolders for .png, .jpg, .webp) · Ctrl+Shift+O'}
+      use:tooltip={'Import an entire folder (scans subfolders for PNG, JPG, WebP, BMP, TIFF) · Ctrl+Shift+O'}
     >
       <FolderOpen size={15} /> Folder
     </button>
@@ -106,7 +106,7 @@
       aria-checked={mode === 'removeBg'}
       class:active={mode === 'removeBg'}
       onclick={() => onmode('removeBg')}
-      use:tooltip={'Remove background with ToonOut and keep original prompt/workflow metadata (unless Strip Metadata is checked in Output).'}
+      use:tooltip={'Remove background with the active AI engine (BEN3 / ToonOut) and keep original prompt/workflow metadata (unless Strip Metadata is checked in Output).'}
     >
       <Scissors size={14} /> Remove BG
     </button>
@@ -115,7 +115,7 @@
       aria-checked={mode === 'bgAndStripMeta'}
       class:active={mode === 'bgAndStripMeta'}
       onclick={() => onmode('bgAndStripMeta')}
-      use:tooltip={'Remove background with ToonOut AND strip all ComfyUI/A1111 prompt, workflow, and EXIF metadata chunks.'}
+      use:tooltip={'Remove background with AI AND strip all ComfyUI/A1111 prompt, workflow, and EXIF metadata chunks.'}
     >
       <Sparkles size={14} /> BG + Strip Meta
     </button>

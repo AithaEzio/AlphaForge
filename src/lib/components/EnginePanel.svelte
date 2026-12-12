@@ -19,6 +19,7 @@
     type DownloadProgressEvent,
     type EngineRuntimeSnapshot,
     type GpuInfo,
+    type ModelId,
   } from '../types';
 
   let {
@@ -34,6 +35,7 @@
     onpause,
     onload,
     onunload,
+    onselectmodel,
   }: {
     engine: EngineRuntimeSnapshot;
     components: ComponentStatus[];
@@ -45,17 +47,26 @@
     oninstall: (id?: string) => void;
     onimport: (id: string, filename: string) => void;
     onpause: () => void;
-    onload: () => void;
+    onload: (modelId?: ModelId) => void;
     onunload: () => void;
+    onselectmodel?: (modelId: ModelId) => void;
   } = $props();
 
-  const allInstalled = $derived(engine.runtimeInstalled && engine.modelInstalled);
+  const activeEntry = $derived(
+    engine.models.find((m) => m.id === engine.activeModel) ?? engine.models[0] ?? null
+  );
+  const hybridReady = $derived(
+    Boolean(engine.models.find((m) => m.id === 'hybrid')?.ready)
+  );
+  const activeInstalled = $derived(
+    activeEntry ? activeEntry.ready : engine.runtimeInstalled && engine.modelInstalled
+  );
   const overviewState = $derived<'ready' | 'standby' | 'running' | 'attention'>(
     downloading || loadingEngine
       ? 'running'
-      : allInstalled && engine.loaded
+      : activeInstalled && engine.loaded
         ? 'ready'
-        : allInstalled
+        : activeInstalled
           ? 'standby'
           : 'attention'
   );
@@ -66,23 +77,28 @@
   <div style="flex: 1; min-width: 0;">
     <strong>
       {#if downloading}
-        Setting up local ToonOut engine…
-      {:else if allInstalled && engine.loaded}
-        ToonOut Loaded · {engine.device?.backend ?? 'Ready'} ({engine.device?.name ?? 'Local'})
-      {:else if allInstalled}
-        ToonOut Engine Ready (Unloaded · 0 MB VRAM)
+        Setting up local AI engine…
+      {:else if activeInstalled && engine.loaded}
+        {activeEntry?.shortName ?? 'Hybrid Fuse'} Loaded · {engine.device?.backend ?? 'Ready'} ({engine.device?.name ?? 'Local'})
+      {:else if activeInstalled}
+        {activeEntry?.shortName ?? 'Hybrid Fuse'} Ready (Unloaded · 0 MB VRAM)
       {:else}
-        Engine Setup Needed (~435 MiB total)
+        Hybrid Fuse Setup Needed (~859 MiB)
       {/if}
     </strong>
     <p style="font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.55;">
       {#if gpus.length > 0}
         Detected GPU: <strong>{gpus[0].name}</strong> ({(gpus[0].vramMb / 1024).toFixed(1)} GB VRAM) ·
-        Vulkan GPU supported with automatic CPU fallback.
+        DirectML GPU · Vulkan GPU · CPU automatic fallback.
       {:else}
-        Runs locally via vision.cpp (Vulkan GPU or CPU). Zero Python or PyTorch required.
+        Runs locally via ONNX Runtime DirectML or vision.cpp Vulkan/CPU. Zero Python or PyTorch.
       {/if}
     </p>
+    {#if engine.fallbackReason}
+      <p style="font-size: 10.5px; color: var(--warn); margin-top: 4px;">
+        Notice: {engine.fallbackReason}
+      </p>
+    {/if}
     {#if engine.lastInferenceMs !== null}
       <p style="font-size: 10.5px; color: var(--muted); margin-top: 4px;">
         Last load: <b>{formatMs(engine.lastLoadMs)}</b> · Last inference: <b>{formatMs(engine.lastInferenceMs)}</b>
@@ -90,14 +106,14 @@
     {/if}
 
     <div class="component-actions">
-      {#if !allInstalled && !downloading}
+      {#if !hybridReady && !downloading}
         <button
           class="primary"
           disabled={!isDesktop}
           onclick={() => oninstall()}
-          use:tooltip={'Download and SHA-256 verify both vision.cpp runtime (~15 MB) and ToonOut F16 GGUF (420 MiB).'}
+          use:tooltip={'Download and SHA-256 verify all Hybrid Fuse components (ONNX Runtime DirectML, BEN3 FP32, vision.cpp, and ToonOut).'}
         >
-          <Download size={14} /> Set up ToonOut Engine
+          <Download size={14} /> Set up Hybrid Engine (~859 MiB)
         </button>
       {/if}
       {#if downloading}
@@ -109,21 +125,21 @@
           <Pause size={14} /> Pause download
         </button>
       {/if}
-      {#if allInstalled && !engine.loaded}
+      {#if activeInstalled && (!engine.loaded || engine.loadedModel !== engine.activeModel)}
         <button
           class="secondary"
           disabled={loadingEngine || !isDesktop}
-          onclick={onload}
-          use:tooltip={'Preload BiRefNet-ToonOut-F16.gguf into GPU VRAM (<100 ms).'}
+          onclick={() => onload(engine.activeModel)}
+          use:tooltip={`Preload ${activeEntry?.name ?? 'active model'} into memory/VRAM.`}
         >
-          <Play size={14} /> {loadingEngine ? 'Loading…' : 'Load into VRAM'}
+          <Play size={14} /> {loadingEngine ? 'Loading…' : `Load ${activeEntry?.shortName ?? 'Model'}`}
         </button>
       {/if}
       {#if engine.loaded}
         <button
           class="secondary"
           onclick={onunload}
-          use:tooltip={'Immediately free GPU VRAM & model RAM. Reloads automatically in <100 ms on next cutout.'}
+          use:tooltip={'Immediately free GPU VRAM & model RAM (0 MB idle). Reloads automatically on next cutout.'}
         >
           <Power size={14} /> Unload VRAM
         </button>
@@ -131,6 +147,58 @@
     </div>
   </div>
 </div>
+
+{#if engine.models.length > 0}
+  <div class="model-lib-grid" aria-label="AI model library">
+    {#each engine.models as model (model.id)}
+      {@const isActive = engine.activeModel === model.id}
+      <div class="model-lib-card" class:active={isActive}>
+        <div class="model-lib-head">
+          <strong>
+            {model.name}
+            {#if model.recommended}<span class="badge-rec">Recommended</span>{/if}
+            {#if model.ready}<span class="badge-ready">Ready</span>{/if}
+          </strong>
+          <small style="color: var(--subtle); font-size: 10px;">~{model.sizeMb} MiB · {model.license}</small>
+        </div>
+        <p style="font-size: 11px; color: var(--muted); line-height: 1.45;">{model.description}</p>
+        <div class="component-actions" style="margin-top: 2px;">
+          {#if isActive}
+            <span class="state-tag ok">Selected Active</span>
+          {:else if model.ready}
+            <button
+              class="secondary"
+              disabled={loadingEngine || downloading}
+              onclick={() => {
+                onselectmodel?.(model.id);
+                if (isDesktop) onload(model.id);
+              }}
+              use:tooltip={`Switch active cutout engine to ${model.name}.`}
+            >
+              Use {model.shortName}
+            </button>
+          {:else}
+            <button
+              class="secondary"
+              disabled={downloading || !isDesktop}
+              onclick={() => {
+                onselectmodel?.(model.id);
+                if (model.id === 'hybrid') {
+                  oninstall();
+                } else {
+                  oninstall(model.componentId);
+                }
+              }}
+              use:tooltip={`Install ${model.name} (~${model.sizeMb} MiB).`}
+            >
+              <Download size={13} /> Install {model.shortName}
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/each}
+  </div>
+{/if}
 
 {#if downloadProgress && downloading}
   <div class="engine-component">

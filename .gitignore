@@ -8,6 +8,7 @@ runtime/
 logs/
 temp/
 Ref/
+_delete_to_free_space/
 *.part
 *.part.json
 .DS_Store

@@ -37,7 +37,7 @@
 
   const tabs: { id: HistoryTab; label: string; tip: string }[] = [
     { id: 'all', label: 'All', tip: 'Show every locally saved cutout, refined edit, and metadata session.' },
-    { id: 'cutouts', label: 'Cutouts', tip: 'Saved ToonOut background-removal sessions.' },
+    { id: 'cutouts', label: 'Cutouts', tip: 'Saved AI background-removal sessions.' },
     { id: 'refined', label: 'Refined', tip: 'Sessions with saved Refine Studio manual mask edits.' },
     { id: 'metadata', label: 'Metadata', tip: 'Byte-lossless metadata-stripped sessions.' },
   ];
@@ -163,7 +163,7 @@
           disabled={busy}
           onclick={() => onopen(item)}
           use:tooltip={item.hasCutout
-            ? `Restore "${item.name}" with its saved ToonOut mask, manual edits, and slider settings (instant, zero AI re-run).`
+            ? `Restore "${item.name}" with its saved AI mask, manual edits, and slider settings (instant, zero AI re-run).`
             : `Reopen "${item.name}" in the workspace with its saved settings.`}
         >
           <span class="history-thumb">
@@ -186,6 +186,9 @@
                 <span class="h-badge">Metadata stripped</span>
               {:else}
                 <span class="h-badge ok">Cutout</span>
+                {#if item.modelId}
+                  <span class="h-badge">{item.modelId}</span>
+                {/if}
                 {#if item.manualEditCount > 0}
                   <span class="h-badge accent">
                     <WandSparkles size={9} /> {item.manualEditCount} {item.manualEditCount === 1 ? 'edit' : 'edits'}

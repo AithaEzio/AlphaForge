@@ -20,6 +20,8 @@
     DownloadProgressEvent,
     EngineRuntimeSnapshot,
     GpuInfo,
+    InferenceQuality,
+    ModelId,
     Theme,
   } from '../types';
 
@@ -43,6 +45,7 @@
     onpause,
     onload,
     onunload,
+    onselectmodel,
   }: {
     tab: SettingsTab;
     settings: AppSettings;
@@ -59,8 +62,9 @@
     oninstall: (id?: string) => void;
     onimport: (id: string, filename: string) => void;
     onpause: () => void;
-    onload: () => void;
+    onload: (modelId?: ModelId) => void;
     onunload: () => void;
+    onselectmodel?: (modelId: ModelId) => void;
   } = $props();
 
   const tabs: { id: SettingsTab; label: string }[] = [
@@ -213,6 +217,61 @@
     </section>
   {:else if tab === 'processing'}
     <section class="settings-section">
+      <h3>Active AI model &amp; tiling quality</h3>
+      <div class="control-row">
+        <label class="control-label" for="active-model-pref">Default AI cutout model</label>
+        <select
+          id="active-model-pref"
+          value={settings.activeModel}
+          onchange={(e) => patch({ activeModel: e.currentTarget.value as ModelId })}
+          use:tooltip={'Hybrid Fuse combines BEN3 pocket removal with ToonOut anime lineart precision (recommended). Or pick standalone BEN3 FP32 / ToonOut.'}
+        >
+          <option value="hybrid">Hybrid Fuse (BEN3 + ToonOut · Recommended)</option>
+          <option value="ben3-fp32">BEN3 Selected-Head (FP32 · 412 MiB)</option>
+          <option value="toonout">ToonOut (BiRefNet F16 · Classic Anime, 420 MiB)</option>
+        </select>
+      </div>
+
+      <div class="control-row">
+        <label class="control-label" for="quality-pref">Inference resolution mode</label>
+        <select
+          id="quality-pref"
+          value={settings.refinement.inferenceQuality}
+          onchange={(e) =>
+            patch({
+              refinement: {
+                ...settings.refinement,
+                inferenceQuality: e.currentTarget.value as InferenceQuality,
+              },
+            })}
+          use:tooltip={'HD Auto-Tile combines global context with 1:1 overlapping tiles on tall/high-res renders to stop 1024px detail loss.'}
+        >
+          <option value="hd-auto-tile">HD Auto-Tile (Recommended · Global + Overlapping Tiles)</option>
+          <option value="standard">Standard Single-Pass (1024 px · Fastest)</option>
+          <option value="ultra-tile">Ultra Tile (Dense Multi-Tile + Fine Pass)</option>
+        </select>
+      </div>
+
+      <label
+        class="check-row"
+        use:tooltip={'Averages a normal pass with a horizontally mirrored pass to smooth asymmetric hair silhouettes and ribbons (2x inference time).'}
+      >
+        <input
+          type="checkbox"
+          checked={settings.refinement.flipEnsemble}
+          onchange={(e) =>
+            patch({
+              refinement: { ...settings.refinement, flipEnsemble: e.currentTarget.checked },
+            })}
+        />
+        <span>
+          2x Flip Ensemble (Horizontal TTA)
+          <small>Boosts tricky hair tips &amp; asymmetric clothing boundaries.</small>
+        </span>
+      </label>
+    </section>
+
+    <section class="settings-section">
       <h3>Compute device &amp; VRAM hygiene</h3>
       <div class="control-row">
         <label class="control-label" for="device-pref">Compute backend</label>
@@ -220,10 +279,10 @@
           id="device-pref"
           value={settings.device}
           onchange={(e) => patch({ device: e.currentTarget.value as DevicePreference })}
-          use:tooltip={'Auto picks your fastest Vulkan GPU (NVIDIA, AMD, or Intel) and falls back to CPU seamlessly.'}
+          use:tooltip={'Auto selects DirectML (for BEN3) or Vulkan (for ToonOut) GPU and falls back to CPU seamlessly if VRAM runs short.'}
         >
-          <option value="auto">Auto · Best Vulkan GPU (Recommended)</option>
-          <option value="vulkan">Force Vulkan GPU</option>
+          <option value="auto">Auto · Best DirectML / Vulkan GPU (Recommended)</option>
+          <option value="gpu">Force GPU (DirectML / Vulkan)</option>
           <option value="cpu">Force CPU (Low VRAM / Compatibility)</option>
         </select>
       </div>
@@ -234,7 +293,7 @@
           id="idle-unload"
           value={String(settings.idleUnloadSecs)}
           onchange={(e) => patch({ idleUnloadSecs: Number(e.currentTarget.value) })}
-          use:tooltip={'Reclaims 100% of GPU VRAM automatically after inactivity. vision.cpp reloads in <100 ms on next run.'}
+          use:tooltip={'Reclaims 100% of GPU VRAM automatically after inactivity (0 MB idle).'}
         >
           <option value="30">After 30 seconds</option>
           <option value="60">After 60 seconds (Recommended)</option>
@@ -243,14 +302,14 @@
         </select>
       </div>
       <p>
-        Automatic idle unload keeps AlphaForge's memory footprint near zero while you paint or work in ComfyUI.
+        Automatic idle unload keeps AlphaForge's memory footprint at zero while you paint or work in ComfyUI.
       </p>
     </section>
 
     <section class="settings-section">
-      <h3>Model input aspect handling</h3>
+      <h3>Standard-mode aspect handling</h3>
       <div class="control-row">
-        <label class="control-label" for="aspect-pref">Non-square images (e.g. Anima 896×1344)</label>
+        <label class="control-label" for="aspect-pref">Non-square framing (Standard 1024px mode)</label>
         <select
           id="aspect-pref"
           value={settings.refinement.aspectMode}
@@ -261,9 +320,9 @@
                 aspectMode: e.currentTarget.value as 'stretch' | 'letterbox',
               },
             })}
-          use:tooltip={'Stretch matches ToonOut training and uses 100% of the 1024×1024 budget. Use Letterbox only for extreme >2.5:1 strips.'}
+          use:tooltip={'Applies in Standard Single-Pass mode. HD Auto-Tile and Ultra Tile always crop 1:1 undistorted square tiles.'}
         >
-          <option value="stretch">Stretch to 1024×1024 (Official ToonOut default)</option>
+          <option value="stretch">Stretch to 1024x1024 (Fast single pass)</option>
           <option value="letterbox">Preserve aspect ratio (Edge-padded letterbox)</option>
         </select>
       </div>
@@ -364,6 +423,7 @@
       {onpause}
       {onload}
       {onunload}
+      onselectmodel={onselectmodel ?? ((m) => patch({ activeModel: m }))}
     />
   {:else}
     <AboutCreator />

@@ -8,6 +8,8 @@ use super::{
     refine::morph_pass,
 };
 use rayon::prelude::*;
+use serde::Deserialize;
+use std::collections::VecDeque;
 
 struct DisjointSet {
     parent: Vec<u32>,
@@ -386,6 +388,189 @@ pub fn erase_bg_color_into_delta(
     changed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjectPickMode {
+    KeepOnly,
+    AddFromBase,
+    Remove,
+}
+
+/// 1-Click Connected-Component Subject Picker (adapted from AlphaCut-maxxing onto AlphaForge's
+/// non-destructive `brush_delta` + `MaskHistory` undo/redo layer):
+/// - Nearest core pixel (`alpha >= 26`, ~10%) within 12 px of the click seeds an 8-connected flood.
+/// - Multi-source 10 px frontier attaches soft anti-aliased halos cleanly to their object.
+/// - Supports `KeepOnly` (isolate object), `Remove` (delete object), and `AddFromBase` (`Shift+Click`).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_object_into_delta(
+    base_alpha: &[u8],
+    cur_alpha: &[u8],
+    delta: &mut [i8],
+    w: usize,
+    h: usize,
+    norm_x: f32,
+    norm_y: f32,
+    mode: ObjectPickMode,
+) -> bool {
+    const CORE_THRESHOLD: u8 = 26;
+    const SEED_SEARCH_RADIUS: isize = 12;
+    const HALO_RADIUS: u8 = 10;
+
+    let n = w * h;
+    if n == 0
+        || base_alpha.len() != n
+        || cur_alpha.len() != n
+        || delta.len() != n
+        || !norm_x.is_finite()
+        || !norm_y.is_finite()
+    {
+        return false;
+    }
+
+    let source: &[u8] = if mode == ObjectPickMode::AddFromBase {
+        base_alpha
+    } else {
+        cur_alpha
+    };
+
+    let cx = (norm_x.clamp(0.0, 1.0) * (w - 1) as f32).round() as isize;
+    let cy = (norm_y.clamp(0.0, 1.0) * (h - 1) as f32).round() as isize;
+
+    let mut seed = None;
+    if source[cy as usize * w + cx as usize] >= CORE_THRESHOLD {
+        seed = Some((cx as usize, cy as usize));
+    } else {
+        let mut best_dist = i64::MAX;
+        for dy in -SEED_SEARCH_RADIUS..=SEED_SEARCH_RADIUS {
+            let sy = cy + dy;
+            if sy < 0 || sy >= h as isize {
+                continue;
+            }
+            for dx in -SEED_SEARCH_RADIUS..=SEED_SEARCH_RADIUS {
+                let sx = cx + dx;
+                if sx < 0 || sx >= w as isize {
+                    continue;
+                }
+                if source[sy as usize * w + sx as usize] < CORE_THRESHOLD {
+                    continue;
+                }
+                let d2 = (dx * dx + dy * dy) as i64;
+                if d2 < best_dist {
+                    best_dist = d2;
+                    seed = Some((sx as usize, sy as usize));
+                }
+            }
+        }
+    }
+    let Some((sx, sy)) = seed else {
+        return false;
+    };
+
+    let mut labels = vec![0u8; n];
+    let mut queue = VecDeque::new();
+    let seed_idx = sy * w + sx;
+    labels[seed_idx] = 1;
+    queue.push_back(seed_idx);
+
+    while let Some(cur) = queue.pop_front() {
+        let x = (cur % w) as isize;
+        let y = (cur / w) as isize;
+        for dy in -1isize..=1 {
+            let ny = y + dy;
+            if ny < 0 || ny >= h as isize {
+                continue;
+            }
+            for dx in -1isize..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = x + dx;
+                if nx < 0 || nx >= w as isize {
+                    continue;
+                }
+                let ni = ny as usize * w + nx as usize;
+                if labels[ni] == 0 && source[ni] >= CORE_THRESHOLD {
+                    labels[ni] = 1;
+                    queue.push_back(ni);
+                }
+            }
+        }
+    }
+
+    for (i, &v) in source.iter().enumerate() {
+        if v >= CORE_THRESHOLD {
+            if labels[i] == 0 {
+                labels[i] = 2;
+            }
+            queue.push_back(i);
+        }
+    }
+
+    for _ in 0..HALO_RADIUS {
+        let wave = queue.len();
+        for _ in 0..wave {
+            let Some(cur) = queue.pop_front() else {
+                break;
+            };
+            let lbl = labels[cur];
+            let x = (cur % w) as isize;
+            let y = (cur / w) as isize;
+            for dy in -1isize..=1 {
+                let ny = y + dy;
+                if ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    if nx < 0 || nx >= w as isize {
+                        continue;
+                    }
+                    let ni = ny as usize * w + nx as usize;
+                    if labels[ni] == 0 && source[ni] > 0 {
+                        labels[ni] = lbl;
+                        queue.push_back(ni);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut modified = false;
+    for i in 0..n {
+        let next_delta = match mode {
+            ObjectPickMode::KeepOnly => {
+                if labels[i] != 1 && cur_alpha[i] > 0 {
+                    -127
+                } else {
+                    continue;
+                }
+            }
+            ObjectPickMode::Remove => {
+                if labels[i] == 1 && cur_alpha[i] > 0 {
+                    -127
+                } else {
+                    continue;
+                }
+            }
+            ObjectPickMode::AddFromBase => {
+                if labels[i] == 1 && base_alpha[i] > cur_alpha[i] {
+                    0 // clears negative erase delta so underlying object returns cleanly!
+                } else {
+                    continue;
+                }
+            }
+        };
+        if delta[i] != next_delta {
+            delta[i] = next_delta;
+            modified = true;
+        }
+    }
+    modified
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +618,54 @@ mod tests {
         let swatches = detect_bg_swatches(&rgb, &alpha, w, h, 3);
         assert_eq!(swatches.len(), 1);
         assert_eq!(swatches[0], "#0f243b");
+    }
+
+    #[test]
+    fn pick_object_isolates_removes_and_restores_separate_subjects() {
+        let w = 40usize;
+        let h = 40usize;
+        let mut base = vec![0u8; w * h];
+        // Subject A at x=4..12, y=10..25 with 1px soft halo
+        for y in 10..25 {
+            for x in 4..12 {
+                base[y * w + x] = 255;
+            }
+        }
+        base[15 * w + 12] = 18; // sub-threshold halo px on A
+        // Subject B at x=24..34, y=10..25
+        for y in 10..25 {
+            for x in 24..34 {
+                base[y * w + x] = 255;
+            }
+        }
+        let mut cur = base.clone();
+        let mut delta = vec![0i8; w * h];
+        // KeepOnly clicking Subject A (x=8, y=17) removes Subject B and preserves A's halo!
+        assert!(pick_object_into_delta(
+            &base,
+            &cur,
+            &mut delta,
+            w,
+            h,
+            8.0 / 39.0,
+            17.0 / 39.0,
+            ObjectPickMode::KeepOnly
+        ));
+        assert_ne!(delta[15 * w + 12], -127);
+        assert_eq!(delta[17 * w + 28], -127);
+        cur[17 * w + 28] = 0;
+
+        // AddFromBase clicking Subject B restores it!
+        assert!(pick_object_into_delta(
+            &base,
+            &cur,
+            &mut delta,
+            w,
+            h,
+            28.0 / 39.0,
+            17.0 / 39.0,
+            ObjectPickMode::AddFromBase
+        ));
+        assert_eq!(delta[17 * w + 28], 0);
     }
 }

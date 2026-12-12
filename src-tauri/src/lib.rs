@@ -16,13 +16,16 @@ pub mod state;
 
 use crate::{
     batch::{collect_images_from_paths, BatchProgressEvent},
-    download::{component_by_id, extract_zip_safe, fetch, hash_file, ComponentSpec, COMPONENTS},
-    engine::EngineRuntimeSnapshot,
+    download::{
+        component_by_id, ensure_ben3_license_sidecars, extract_onnxruntime_nupkg_safe,
+        extract_zip_safe, fetch, hash_file, ComponentSpec, COMPONENTS,
+    },
+    engine::{EngineRuntimeSnapshot, ModelId},
     gpu::GpuInfo,
     imaging::{
         cleanup::{
             compute_main_subject_mask, detect_bg_swatches, erase_bg_color_into_delta,
-            EraseBgColorOpts,
+            pick_object_into_delta, EraseBgColorOpts, ObjectPickMode,
         },
         decode_image_bytes,
         edge_brushes::{
@@ -37,16 +40,17 @@ use crate::{
         history::{DirtyRect, MaskHistory, UndoState},
         refine::{
             find_alpha_bounds, fit_alpha_max_dim, fit_rgba_max_dim, make_thumbnail_rgb,
-            prepare_model_input, refine_alpha_mask, refine_base_alpha_f32, render_cutout,
-            restore_raw_mask, CropRect,
+            refine_alpha_mask, refine_base_alpha_f32, render_cutout, render_edge_audit_rgba,
+            CropRect,
         },
         selection::{
             apply_weights_to_delta, compute_magic_wand_weights, compute_object_grabcut_weights,
             compute_quick_select_weights, object_shape_bounds, preview_magic_wand_overlay_png,
             rasterize_polygon_mask, MagicWandParams, ObjectSelectParams, QuickSelectParams,
         },
-        parse_hex_rgb, AspectMode, ExportSettings, FramingSettings, MarginUnit, PngCompression,
-        RefinementSettings,
+        tiling::predict_mask_adaptive,
+        parse_hex_rgb, AspectMode, ExportSettings, FramingSettings, InferenceQuality, MarginUnit,
+        PngCompression, RefinementSettings,
     },
     metadata::{inspect_metadata, strip_metadata_lossless},
     sessions::{SaveSessionInput, SessionSummary},
@@ -132,21 +136,43 @@ pub struct BrushStroke {
     pub opacity: f32,  // 0.0..=1.0
 }
 
+fn model_id_for_component(id: &str) -> Option<ModelId> {
+    match id {
+        "ben3-fp32" => Some(ModelId::Ben3Fp32),
+        "toonout" => Some(ModelId::ToonOut),
+        _ => None,
+    }
+}
+
 fn component_statuses(state: &AppState) -> Vec<ComponentStatus> {
     COMPONENTS
         .iter()
         .map(|spec| {
-            let (installed, location) = if spec.id == "visioncpp" {
-                let dll = state.engine.dll_path();
-                (
-                    dll.is_some(),
-                    dll.unwrap_or_else(|| state.runtime_dir.join("visioncpp.dll"))
-                        .display()
-                        .to_string(),
-                )
-            } else {
-                let model = state.engine.model_path();
-                (model.is_file(), model.display().to_string())
+            let (installed, location) = match spec.id {
+                "onnxruntime-dml" => {
+                    let dll = state.engine.ort_dll_path();
+                    (
+                        dll.is_some(),
+                        dll.unwrap_or_else(|| state.ort_runtime_dir.join("onnxruntime.dll"))
+                            .display()
+                            .to_string(),
+                    )
+                }
+                "visioncpp" => {
+                    let dll = state.engine.vcpp_dll_path();
+                    (
+                        dll.is_some(),
+                        dll.unwrap_or_else(|| state.runtime_dir.join("visioncpp.dll"))
+                            .display()
+                            .to_string(),
+                    )
+                }
+                other => {
+                    let model = model_id_for_component(other)
+                        .map(|m| state.engine.model_file_path(m))
+                        .unwrap_or_else(|| state.models_dir.join(spec.filename));
+                    (model.is_file(), model.display().to_string())
+                }
             };
             let part = state.temp_dir.join(format!("{}.part", spec.filename));
             let partial_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -264,6 +290,7 @@ fn refresh_session_render(
 
     let rendered = render_cutout(
         &sess.decoded.rgb,
+        sess.decoded.source_alpha.as_deref(),
         base_mask,
         sess.brush_delta.as_deref(),
         sess.decoded.width,
@@ -273,18 +300,6 @@ fn refresh_session_render(
     );
     let cutout_png =
         encode_preview_cutout(&rendered.rgba, rendered.width, rendered.height, preview_quality)?;
-    let mask_png =
-        encode_preview_mask(&rendered.alpha, rendered.width, rendered.height, preview_quality)?;
-    let cropped_orig_png = if rendered.crop_rect.is_some() {
-        Some(encode_preview_original(
-            &rendered.original_rgb,
-            rendered.width,
-            rendered.height,
-            preview_quality,
-        )?)
-    } else {
-        None
-    };
 
     let crop_rect = if refine_studio {
         compute_crop_guide(&rendered.alpha, rendered.width, rendered.height, framing)
@@ -294,11 +309,13 @@ fn refresh_session_render(
     let out_w = rendered.width;
     let out_h = rendered.height;
 
+    // Lazy-encode mask, edge audit, and cropped-original PNGs on first request to keep slider ticks & RAM light.
     sess.rendered = Some(rendered);
     sess.rendered_for_refine_studio = refine_studio;
     sess.preview_cutout_png = Some(cutout_png);
-    sess.preview_mask_png = Some(mask_png);
-    sess.preview_cropped_original_png = cropped_orig_png;
+    sess.preview_mask_png = None;
+    sess.preview_audit_png = None;
+    sess.preview_cropped_original_png = None;
 
     Ok(SessionRenderMeta {
         out_w,
@@ -369,26 +386,9 @@ fn save_settings(
                     ) {
                         sess.preview_cutout_png = Some(png);
                     }
-                    if let Ok(png) = encode_preview_mask(
-                        &rendered.alpha,
-                        rendered.width,
-                        rendered.height,
-                        saved.preview_quality,
-                    ) {
-                        sess.preview_mask_png = Some(png);
-                    }
-                    if rendered.crop_rect.is_some() {
-                        if let Ok(png) = encode_preview_original(
-                            &rendered.original_rgb,
-                            rendered.width,
-                            rendered.height,
-                            saved.preview_quality,
-                        ) {
-                            sess.preview_cropped_original_png = Some(png);
-                        }
-                    } else {
-                        sess.preview_cropped_original_png = None;
-                    }
+                    sess.preview_mask_png = None;
+                    sess.preview_audit_png = None;
+                    sess.preview_cropped_original_png = None;
                 }
                 Some(sess.item_id.clone())
             } else {
@@ -415,7 +415,10 @@ fn engine_status(state: State<'_, Arc<AppState>>) -> Result<(EngineRuntimeSnapsh
 }
 
 #[tauri::command]
-async fn engine_load(state: State<'_, Arc<AppState>>) -> Result<EngineRuntimeSnapshot, String> {
+async fn engine_load(
+    state: State<'_, Arc<AppState>>,
+    model_id: Option<ModelId>,
+) -> Result<EngineRuntimeSnapshot, String> {
     let st = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let pref = st
@@ -423,7 +426,11 @@ async fn engine_load(state: State<'_, Arc<AppState>>) -> Result<EngineRuntimeSna
             .lock()
             .map_err(|_| "Settings lock failed")?
             .device;
-        st.engine.ensure_loaded(pref)?;
+        if let Some(m) = model_id {
+            st.engine.ensure_loaded_for(m, pref)?;
+        } else {
+            st.engine.ensure_loaded(pref)?;
+        }
         Ok(st.engine.snapshot())
     })
     .await
@@ -528,7 +535,28 @@ async fn engine_install_component(
             part
         };
 
-        if spec.kind == "runtime-zip" {
+        if spec.id == "onnxruntime-dml" {
+            let _ = app.emit(
+                "engine-download",
+                DownloadProgressEvent {
+                    component_id: spec.id.into(),
+                    phase: "extracting".into(),
+                    received: spec.size,
+                    total: spec.size,
+                    bytes_per_sec: 0,
+                    message: "Extracting ONNX Runtime DirectML & CPU libraries…".into(),
+                },
+            );
+            st.engine.unload();
+            let _ = fs::remove_dir_all(&st.ort_runtime_dir);
+            extract_onnxruntime_nupkg_safe(&staged_file, &st.ort_runtime_dir)?;
+            if staged_file.starts_with(&st.temp_dir) {
+                let _ = fs::remove_file(&staged_file);
+            }
+            if st.engine.ort_dll_path().is_none() {
+                return Err("Package extracted, but onnxruntime.dll was not found inside.".into());
+            }
+        } else if spec.id == "visioncpp" {
             let _ = app.emit(
                 "engine-download",
                 DownloadProgressEvent {
@@ -546,11 +574,14 @@ async fn engine_install_component(
             if staged_file.starts_with(&st.temp_dir) {
                 let _ = fs::remove_file(&staged_file);
             }
-            if st.engine.dll_path().is_none() {
+            if st.engine.vcpp_dll_path().is_none() {
                 return Err("Archive extracted, but visioncpp.dll was not found inside.".into());
             }
         } else {
-            let target = st.engine.model_path();
+            let model_enum = model_id_for_component(spec.id);
+            let target = model_enum
+                .map(|m| st.engine.model_file_path(m))
+                .unwrap_or_else(|| st.models_dir.join(spec.filename));
             if let Some(p) = target.parent() {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
@@ -558,6 +589,9 @@ async fn engine_install_component(
                 fs::rename(&staged_file, &target).map_err(|e| e.to_string())?;
             } else {
                 fs::copy(&staged_file, &target).map_err(|e| e.to_string())?;
+            }
+            if model_enum.is_some_and(ModelId::is_ben3) {
+                ensure_ben3_license_sidecars(&st.models_dir)?;
             }
         }
 
@@ -589,7 +623,7 @@ async fn import_paths(
         let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
         let discovered = collect_images_from_paths(&path_bufs);
         if discovered.is_empty() {
-            return Err("No supported images found (.png, .jpg, .jpeg, .webp).".into());
+            return Err("No supported images found (.png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff).".into());
         }
 
         if replace_queue {
@@ -645,6 +679,7 @@ async fn import_paths(
                 output_path: None,
                 error: None,
                 inference_ms: None,
+                model_used: None,
                 has_cutout: false,
                 revision: 1,
                 refinement_override: None,
@@ -698,6 +733,7 @@ async fn paste_from_clipboard(
             output_path: None,
             error: None,
             inference_ms: None,
+            model_used: None,
             has_cutout: false,
             revision: 1,
             refinement_override: None,
@@ -787,6 +823,7 @@ async fn select_item(
                 preview_cropped_original_png: None,
                 preview_cutout_png: None,
                 preview_mask_png: None,
+                preview_audit_png: None,
             });
         }
 
@@ -823,7 +860,7 @@ fn persist_active_session(
     export_cfg: &ExportSettings,
     output_path: Option<String>,
 ) {
-    let (session_id, name, path, bg_swatches, inference_ms) = {
+    let (session_id, name, path, bg_swatches, inference_ms, model_used) = {
         let Ok(mut q) = st.queue.lock() else { return };
         let Some(item) = q.iter_mut().find(|i| i.id == item_id) else {
             return;
@@ -838,6 +875,7 @@ fn persist_active_session(
             item.path.clone(),
             item.bg_swatches.clone(),
             item.inference_ms,
+            item.model_used.clone(),
         )
     };
 
@@ -881,6 +919,7 @@ fn persist_active_session(
         manual_edit_count: sess.history.state().undo_count,
         metadata_stripped: mode != OperationMode::RemoveBg || export_cfg.strip_metadata,
         inference_ms,
+        model_id: model_used,
         bg_swatches,
         refinement: refinement.clone(),
         framing: framing.clone(),
@@ -899,9 +938,9 @@ async fn process_active(
     let st = Arc::clone(&state);
     let in_refine = refine_studio.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let (device_pref, preview_quality) = {
+        let (active_model, device_pref, preview_quality) = {
             let g = st.settings.lock().map_err(|_| "Settings lock failed")?;
-            (g.device, g.preview_quality)
+            (g.active_model, g.device, g.preview_quality)
         };
 
         // Ensure item is loaded into ActiveSession
@@ -914,10 +953,17 @@ async fn process_active(
             (sess.decoded.rgb.clone(), sess.decoded.width, sess.decoded.height)
         };
 
-        let (input_1024, letterbox) = prepare_model_input(&rgb, w, h, refinement.aspect_mode)?;
-        let (mask_1024, inf_ms, device_info) =
-            st.engine.predict_mask(&input_1024, 1024, 1024, device_pref)?;
-        let base_mask = restore_raw_mask(&mask_1024, letterbox, w, h)?;
+        let (base_mask, inf_ms, device_info) = predict_mask_adaptive(
+            &st.engine,
+            active_model,
+            &rgb,
+            w,
+            h,
+            device_pref,
+            refinement.inference_quality,
+            refinement.aspect_mode,
+            refinement.flip_ensemble,
+        )?;
         let bg_swatches = detect_bg_swatches(&rgb, &base_mask, w as usize, h as usize, 3);
 
         let meta = {
@@ -941,6 +987,7 @@ async fn process_active(
             item.has_cutout = true;
             item.status = "done".into();
             item.inference_ms = Some(inf_ms);
+            item.model_used = Some(active_model.short_name().to_owned());
             item.output_width = Some(meta.out_w);
             item.output_height = Some(meta.out_h);
             item.crop_rect = meta.crop_rect;
@@ -1391,9 +1438,9 @@ async fn apply_object_select(
     let st = Arc::clone(&state);
     let in_refine = refine_studio.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
-        let (device_pref, preview_quality) = {
+        let (active_model, device_pref, preview_quality) = {
             let g = st.settings.lock().map_err(|_| "Settings lock failed")?;
-            (g.device, g.preview_quality)
+            (g.active_model, g.device, g.preview_quality)
         };
 
         // Read snapshot of image dimensions & RGB so AI inference doesn't hold ActiveSession lock
@@ -1409,8 +1456,9 @@ async fn apply_object_select(
             (sess.decoded.rgb.clone(), sess.decoded.width as usize, sess.decoded.height as usize)
         };
 
+        let use_ai = params.solver == "ai" || params.solver == "toonout";
         let erase = params.tool == "erase";
-        let (rect, weights, step_label) = if params.solver == "toonout" {
+        let (rect, weights, step_label) = if use_ai {
             let (bx0, by0, bx1, by1) = object_shape_bounds(w, h, &params)
                 .ok_or_else(|| "Draw a slightly larger box or lasso for AI Re-Cut.".to_owned())?;
             let bw = bx1 - bx0 + 1;
@@ -1430,11 +1478,17 @@ async fn apply_object_select(
                 let dst = ry * rw * 3;
                 crop_rgb[dst..dst + rw * 3].copy_from_slice(&rgb[src..src + rw * 3]);
             }
-            let (input_1024, letterbox) =
-                prepare_model_input(&crop_rgb, rw as u32, rh as u32, AspectMode::Letterbox)?;
-            let (mask_1024, _, _) =
-                st.engine.predict_mask(&input_1024, 1024, 1024, device_pref)?;
-            let crop_mask = restore_raw_mask(&mask_1024, letterbox, rw as u32, rh as u32)?;
+            let (crop_mask, _, _) = predict_mask_adaptive(
+                &st.engine,
+                active_model,
+                &crop_rgb,
+                rw as u32,
+                rh as u32,
+                device_pref,
+                InferenceQuality::Standard,
+                AspectMode::Letterbox,
+                refinement.flip_ensemble,
+            )?;
 
             let mut wts: Vec<f32> = crop_mask.iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
             // Clip strictly inside drawn Box or Lasso
@@ -1493,9 +1547,9 @@ async fn apply_object_select(
                 .get_or_insert_with(|| vec![0i8; w * h])
                 .clone();
 
-            if params.solver == "toonout" && !erase {
+            if use_ai && !erase {
                 // High-res AI Re-Cut in Keep mode replaces the matte INSIDE the drawn shape with
-                // the crisp zoomed ToonOut prediction (both keeping missed hair & erasing missed gaps!)
+                // the crisp zoomed active-model prediction (keeping missed hair & erasing missed gaps!)
                 let base_no_brush = refine_alpha_mask(
                     &sess.decoded.rgb,
                     sess.raw_mask.as_ref().unwrap(),
@@ -1545,6 +1599,78 @@ async fn apply_object_select(
             } else if let Some(delta) = sess.brush_delta.as_mut() {
                 apply_weights_to_delta(delta, w, rect, &weights, erase);
                 sess.history.record_diff(step_label, &before, delta, w, h);
+            }
+            refresh_session_render(sess, &refinement, &framing, preview_quality, in_refine)?
+        };
+        finalize_queue_after_edit(&st, &item_id, meta)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn apply_pick_object(
+    state: State<'_, Arc<AppState>>,
+    item_id: String,
+    norm_x: f32,
+    norm_y: f32,
+    mode: ObjectPickMode,
+    refinement: RefinementSettings,
+    framing: FramingSettings,
+    refine_studio: Option<bool>,
+) -> Result<ProcessResult, String> {
+    let st = Arc::clone(&state);
+    let in_refine = refine_studio.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview_quality = st
+            .settings
+            .lock()
+            .map(|g| g.preview_quality)
+            .unwrap_or_default();
+        let meta = {
+            let mut guard = st.active.lock().map_err(|_| "Session lock failed")?;
+            let sess = guard
+                .as_mut()
+                .filter(|s| s.item_id == item_id)
+                .ok_or_else(|| "No active image.".to_owned())?;
+            let w = sess.decoded.width as usize;
+            let h = sess.decoded.height as usize;
+            let base_mask = sess
+                .raw_mask
+                .as_ref()
+                .ok_or_else(|| "Run background removal first.".to_owned())?;
+            let base_refined: Vec<u8> = refine_base_alpha_f32(
+                &sess.decoded.rgb,
+                base_mask,
+                sess.decoded.width,
+                sess.decoded.height,
+                &refinement,
+            )
+            .into_iter()
+            .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+            .collect();
+            let cur_alpha = refine_alpha_mask(
+                &sess.decoded.rgb,
+                base_mask,
+                sess.brush_delta.as_deref(),
+                sess.decoded.width,
+                sess.decoded.height,
+                &refinement,
+            );
+            let before = sess
+                .brush_delta
+                .get_or_insert_with(|| vec![0i8; w * h])
+                .clone();
+            if let Some(delta) = sess.brush_delta.as_mut() {
+                if pick_object_into_delta(&base_refined, &cur_alpha, delta, w, h, norm_x, norm_y, mode) {
+                    let label = match mode {
+                        ObjectPickMode::KeepOnly => "Isolate Object",
+                        ObjectPickMode::AddFromBase => "Add Object",
+                        ObjectPickMode::Remove => "Remove Object",
+                    };
+                    sess.history.record_diff(label, &before, delta, w, h);
+                }
             }
             refresh_session_render(sess, &refinement, &framing, preview_quality, in_refine)?
         };
@@ -2060,6 +2186,7 @@ async fn open_session(
             preview_cropped_original_png: None,
             preview_cutout_png: None,
             preview_mask_png: None,
+            preview_audit_png: None,
         };
 
         let has_cutout = sess.raw_mask.is_some();
@@ -2106,6 +2233,7 @@ async fn open_session(
             output_path: payload.summary.output_path.map(PathBuf::from),
             error: None,
             inference_ms: payload.summary.inference_ms,
+            model_used: payload.summary.model_id,
             has_cutout,
             revision: 2,
             refinement_override: Some(saved_settings.refinement.clone()),
@@ -2271,6 +2399,7 @@ async fn export_active(
                     .ok_or_else(|| "Run background removal before exporting.".to_owned())?;
                 Some(render_cutout(
                     &sess.decoded.rgb,
+                    sess.decoded.source_alpha.as_deref(),
                     base_mask,
                     sess.brush_delta.as_deref(),
                     sess.decoded.width,
@@ -2374,6 +2503,7 @@ async fn copy_active_to_clipboard(
                     .ok_or_else(|| "Remove background before copying cutout.".to_owned())?;
                 Some(render_cutout(
                     &sess.decoded.rgb,
+                    sess.decoded.source_alpha.as_deref(),
                     base_mask,
                     sess.brush_delta.as_deref(),
                     sess.decoded.width,
@@ -2515,16 +2645,70 @@ pub fn run() {
                         }
                     }
                     ["preview", kind, id] => {
-                        let mut bytes = st.active.lock().ok().and_then(|g| {
-                            let sess = g.as_ref().filter(|s| s.item_id == *id)?;
+                        let quality = st
+                            .settings
+                            .lock()
+                            .map(|g| g.preview_quality)
+                            .unwrap_or_default();
+                        let mut bytes = st.active.lock().ok().and_then(|mut g| {
+                            let sess = g.as_mut().filter(|s| s.item_id == *id)?;
                             match *kind {
                                 "original" => Some(sess.preview_original_png.clone()),
-                                "original_cropped" => sess
-                                    .preview_cropped_original_png
-                                    .clone()
-                                    .or_else(|| Some(sess.preview_original_png.clone())),
+                                "original_cropped" => {
+                                    if sess.rendered.as_ref().is_some_and(|r| r.crop_rect.is_some()) {
+                                        if sess.preview_cropped_original_png.is_none() {
+                                            if let Some(ref r) = sess.rendered {
+                                                sess.preview_cropped_original_png = encode_preview_original(
+                                                    &r.original_rgb,
+                                                    r.width,
+                                                    r.height,
+                                                    quality,
+                                                )
+                                                .ok();
+                                            }
+                                        }
+                                        sess.preview_cropped_original_png
+                                            .clone()
+                                            .or_else(|| Some(sess.preview_original_png.clone()))
+                                    } else {
+                                        Some(sess.preview_original_png.clone())
+                                    }
+                                }
                                 "cutout" => sess.preview_cutout_png.clone(),
-                                "mask" => sess.preview_mask_png.clone(),
+                                "mask" => {
+                                    if sess.preview_mask_png.is_none() {
+                                        if let Some(ref r) = sess.rendered {
+                                            sess.preview_mask_png = encode_preview_mask(
+                                                &r.alpha,
+                                                r.width,
+                                                r.height,
+                                                quality,
+                                            )
+                                            .ok();
+                                        }
+                                    }
+                                    sess.preview_mask_png.clone()
+                                }
+                                "audit" => {
+                                    if sess.preview_audit_png.is_none() {
+                                        if let Some(ref r) = sess.rendered {
+                                            let audit_rgba = render_edge_audit_rgba(
+                                                &r.original_rgb,
+                                                &r.alpha,
+                                                r.width as usize,
+                                                r.height as usize,
+                                            );
+                                            sess.preview_audit_png = encode_preview_cutout(
+                                                &audit_rgba,
+                                                r.width,
+                                                r.height,
+                                                quality,
+                                            )
+                                            .ok();
+                                        }
+                                    }
+                                    sess.preview_audit_png.clone()
+                                }
                                 _ => None,
                             }
                         });
@@ -2583,6 +2767,7 @@ pub fn run() {
             apply_magic_wand,
             apply_quick_select,
             apply_object_select,
+            apply_pick_object,
             apply_keep_main_subject,
             apply_erase_bg_color,
             apply_soften_edge,
@@ -2660,6 +2845,7 @@ mod tests {
         }
         let rendered = render_cutout(
             &dec.rgb,
+            dec.source_alpha.as_deref(),
             &mask,
             None,
             dec.width,

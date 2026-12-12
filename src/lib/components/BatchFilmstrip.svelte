@@ -123,7 +123,7 @@
           onclick={onstart}
           use:tooltip={mode === 'metadataOnly'
             ? 'Byte-losslessly strip metadata across all queued images.'
-            : 'Run ToonOut batch export across all queued images.'}
+            : 'Run active AI engine batch export across all queued images.'}
         >
           <Play size={13} />
           {mode === 'metadataOnly'

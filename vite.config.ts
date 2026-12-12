@@ -24,7 +24,7 @@ function devRefImagePlugin(): Plugin {
         });
       };
       serveRef('/__dev_ref_test_image.png', 'Test Image.png');
-      serveRef('/__dev_ref_test_cutout.png', 'test_image_cutout_preview.png', 'Test Image.png');
+      serveRef('/__dev_ref_test_cutout.png', 'test_image_cutout_preview Local.png', 'Test Image.png');
     },
   };
 }

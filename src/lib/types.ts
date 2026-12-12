@@ -2,13 +2,25 @@ export type Theme = 'dark' | 'neon' | 'light';
 export type MotionPreference = 'auto' | 'reduced';
 export type PreviewQuality = 'native' | 'balanced' | 'fast';
 export type OperationMode = 'removeBg' | 'bgAndStripMeta' | 'metadataOnly';
-export type DevicePreference = 'auto' | 'vulkan' | 'cpu';
+export type DevicePreference = 'auto' | 'gpu' | 'cpu';
+export type ModelId = 'hybrid' | 'ben3-fp32' | 'toonout';
+export type InferenceQuality = 'standard' | 'hd-auto-tile' | 'ultra-tile';
+export type EdgePresetId = 'animeRender' | 'fineHair' | 'crispCel' | 'rawModel';
 export type ExportFormat = 'png' | 'webp' | 'jpg' | 'psd';
 export type PngCompression = 'fast' | 'smallest';
 export type AspectMode = 'stretch' | 'letterbox';
 export type BackgroundKind = 'transparent' | 'solid' | 'blur';
 export type MarginUnit = 'px' | 'percent';
-export type BackdropMode = 'checkerDark' | 'checkerLight' | 'black' | 'white' | 'maskGray' | 'maskRuby';
+export type BackdropMode =
+  | 'checkerDark'
+  | 'checkerLight'
+  | 'black'
+  | 'white'
+  | 'green'
+  | 'custom'
+  | 'maskGray'
+  | 'maskRuby'
+  | 'edgeAudit';
 export type CompareMode = 'result' | 'split' | 'original';
 export type SelectionTool =
   | 'pan'
@@ -20,8 +32,9 @@ export type SelectionTool =
   | 'refineEdge'
   | 'defringe';
 export type ToolAction = 'keep' | 'erase';
-export type ObjectShape = 'box' | 'lasso';
-export type ObjectSolver = 'grabcut' | 'toonout';
+export type ObjectShape = 'click' | 'box' | 'lasso';
+export type ObjectSolver = 'grabcut' | 'ai';
+export type ObjectPickMode = 'keepOnly' | 'addFromBase' | 'remove';
 export type DefringeSampleMode = 'auto' | 'seed' | 'swatch';
 
 export interface CropRect {
@@ -49,6 +62,12 @@ export interface RefinementSettings {
   cleanHaze: number;
   removeIslands: number;
   guidedUpsample: boolean;
+  edgeReconstruct: number;
+  detailPreserve: number;
+  antiJag: number;
+  cutoutStrength: number;
+  inferenceQuality: InferenceQuality;
+  flipEnsemble: boolean;
   shiftEdge: number;
   feather: number;
   smooth: number;
@@ -90,6 +109,7 @@ export interface AppSettings {
   noticeDurationSecs: number;
   previewQuality: PreviewQuality;
   mode: OperationMode;
+  activeModel: ModelId;
   device: DevicePreference;
   idleUnloadSecs: number;
   refinement: RefinementSettings;
@@ -113,15 +133,34 @@ export interface ActiveDeviceInfo {
   isGpu: boolean;
 }
 
+export interface ModelStatus {
+  id: ModelId;
+  name: string;
+  shortName: string;
+  runtimeId: string;
+  componentId: string;
+  runtimeInstalled: boolean;
+  modelInstalled: boolean;
+  ready: boolean;
+  recommended: boolean;
+  description: string;
+  sizeMb: number;
+  license: string;
+}
+
 export interface EngineRuntimeSnapshot {
+  activeModel: ModelId;
+  loadedModel: ModelId | null;
   runtimeInstalled: boolean;
   modelInstalled: boolean;
   loaded: boolean;
   device: ActiveDeviceInfo | null;
+  fallbackReason: string | null;
   runtimePath: string;
   modelPath: string;
   lastInferenceMs: number | null;
   lastLoadMs: number | null;
+  models: ModelStatus[];
 }
 
 export interface ComponentSpec {
@@ -190,6 +229,7 @@ export interface LoadedImageSummary {
   error: string | null;
   relativeSubdir: string | null;
   inferenceMs: number | null;
+  modelUsed?: string | null;
   revision: number;
 }
 
@@ -208,6 +248,7 @@ export interface SessionSummary {
   manualEditCount: number;
   metadataStripped: boolean;
   inferenceMs: number | null;
+  modelId?: string | null;
   hasThumb: boolean;
   createdMs: number;
   updatedMs: number;
@@ -338,15 +379,111 @@ export function emptyUndoState(): UndoState {
   };
 }
 
+export const EDGE_PRESETS: Record<
+  EdgePresetId,
+  {
+    label: string;
+    hint: string;
+    patch: Partial<RefinementSettings>;
+  }
+> = {
+  animeRender: {
+    label: 'Anime Render',
+    hint: 'Balanced Stage-2 reconstruction for glossy anime illustrations & 3D renders',
+    patch: {
+      defringeEnabled: true,
+      defringeStrength: 0.85,
+      haloKiller: 0.45,
+      smartChoke: 0,
+      cleanHaze: 0.04,
+      removeIslands: 0.3,
+      edgeReconstruct: 0.7,
+      detailPreserve: 0.75,
+      antiJag: 0.55,
+      cutoutStrength: 0,
+      shiftEdge: 0,
+      feather: 0,
+      smooth: 0,
+      contrast: 0,
+    },
+  },
+  fineHair: {
+    label: 'Fine Hair',
+    hint: 'Protects delicate 1-4px stray strands, ribbons, and soft backlit hair tips',
+    patch: {
+      defringeEnabled: true,
+      defringeStrength: 0.9,
+      haloKiller: 0.5,
+      smartChoke: 0,
+      cleanHaze: 0.02,
+      removeIslands: 0.15,
+      edgeReconstruct: 0.85,
+      detailPreserve: 0.95,
+      antiJag: 0.4,
+      cutoutStrength: -18,
+      shiftEdge: 0,
+      feather: 0,
+      smooth: 0,
+      contrast: -0.05,
+    },
+  },
+  crispCel: {
+    label: 'Crisp Cel',
+    hint: 'Razor-clean smooth cel-shaded vector contours with zero outer ghost haze',
+    patch: {
+      defringeEnabled: true,
+      defringeStrength: 0.85,
+      haloKiller: 0.55,
+      smartChoke: 0.15,
+      cleanHaze: 0.07,
+      removeIslands: 0.45,
+      edgeReconstruct: 0.65,
+      detailPreserve: 0.55,
+      antiJag: 0.75,
+      cutoutStrength: 22,
+      shiftEdge: -0.25,
+      feather: 0,
+      smooth: 0,
+      contrast: 0.25,
+    },
+  },
+  rawModel: {
+    label: 'Raw Model',
+    hint: 'Unfiltered base AI matte with all Stage-2 smoothing and haze cleanup bypassed',
+    patch: {
+      defringeEnabled: false,
+      defringeStrength: 0,
+      haloKiller: 0,
+      smartChoke: 0,
+      cleanHaze: 0,
+      removeIslands: 0,
+      edgeReconstruct: 0,
+      detailPreserve: 0.5,
+      antiJag: 0,
+      cutoutStrength: 0,
+      shiftEdge: 0,
+      feather: 0,
+      smooth: 0,
+      contrast: 0,
+    },
+  },
+};
+
 export function defaultRefinement(): RefinementSettings {
   return {
     defringeEnabled: true,
     defringeStrength: 0.85,
-    haloKiller: 0.35,
+    haloKiller: 0.45,
     smartChoke: 0,
-    cleanHaze: 0.03,
+    cleanHaze: 0.04,
     removeIslands: 0.3,
     guidedUpsample: true,
+    edgeReconstruct: 0.7,
+    detailPreserve: 0.75,
+    antiJag: 0.55,
+    cutoutStrength: 0,
+    inferenceQuality: 'hd-auto-tile',
+    flipEnsemble: false,
     shiftEdge: 0,
     feather: 0,
     smooth: 0,
@@ -394,6 +531,7 @@ export function defaultSettings(): AppSettings {
     noticeDurationSecs: 10,
     previewQuality: 'native',
     mode: 'removeBg',
+    activeModel: 'hybrid',
     device: 'auto',
     idleUnloadSecs: 60,
     refinement: defaultRefinement(),

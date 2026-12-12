@@ -26,6 +26,8 @@
     type GpuInfo,
     type LoadedImageSummary,
     type MagicWandParams,
+    type ModelId,
+    type ObjectPickMode,
     type ObjectSelectParams,
     type ObjectShape,
     type ObjectSolver,
@@ -56,14 +58,18 @@
   let gpus = $state<GpuInfo[]>([]);
   let portableRoot = $state('.');
   let engine = $state<EngineRuntimeSnapshot>({
+    activeModel: 'hybrid',
+    loadedModel: null,
     runtimeInstalled: false,
     modelInstalled: false,
     loaded: false,
     device: null,
+    fallbackReason: null,
     runtimePath: '',
     modelPath: '',
     lastInferenceMs: null,
     lastLoadMs: null,
+    models: [],
   });
   let components = $state<ComponentStatus[]>([]);
   let history = $state<SessionSummary[]>([]);
@@ -71,6 +77,11 @@
   let queue = $state<LoadedImageSummary[]>([]);
   let selectedId = $state<string | null>(null);
   let backdrop = $state<BackdropMode>('checkerDark');
+  let customBackdropColor = $state<string>(
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('alphaforge-custom-bg') || '#1e293b'
+      : '#1e293b'
+  );
   let compare = $state<CompareMode>('result');
   let loupe = $state(false);
   let refineStudio = $state(false);
@@ -158,7 +169,20 @@
   let unlistenFns: (() => void)[] = [];
 
   const activeItem = $derived(queue.find((i) => i.id === selectedId) ?? null);
-  const engineReady = $derived(engine.runtimeInstalled && engine.modelInstalled);
+  const activeModelMeta = $derived(
+    engine.models.find((m) => m.id === settings.activeModel) ?? null
+  );
+  const activeModelShort = $derived(
+    activeModelMeta?.shortName ??
+      (settings.activeModel === 'hybrid'
+        ? 'Hybrid Fuse'
+        : settings.activeModel === 'ben3-fp32'
+          ? 'BEN3 FP32'
+          : 'ToonOut')
+  );
+  const engineReady = $derived(
+    activeModelMeta ? activeModelMeta.ready : engine.runtimeInstalled && engine.modelInstalled
+  );
 
   const engineState = $derived<EngineLightState>(
     !workspaceReady
@@ -183,18 +207,26 @@
             ? 'Processing'
             : engineReady
               ? engine.loaded
-                ? `Loaded · ${engine.device?.backend ?? 'GPU'}`
-                : 'ToonOut · Unloaded'
-              : 'Setup Engine'
+                ? `${activeModelShort} · ${engine.device?.backend ?? 'GPU'}`
+                : `${activeModelShort} · Unloaded`
+              : `Setup ${activeModelShort}`
   );
 
   const engineHint = $derived(
     !engineReady
-      ? 'ToonOut engine needs setup. Click to open Settings → Engine.'
+      ? `${activeModelShort} engine needs setup. Click to open Settings → Engine.`
       : engine.loaded
-        ? `ToonOut is loaded in VRAM (${engine.device?.backend ?? 'GPU'} · ${engine.device?.name ?? ''}). Click to manage or unload.`
-        : 'ToonOut is installed and unloaded (0 MB VRAM). Reloads in <100 ms on next cutout. Click to manage.'
+        ? `${activeModelShort} is loaded (${engine.device?.backend ?? 'GPU'} · ${engine.device?.name ?? ''}). Click to manage or unload.`
+        : `${activeModelShort} is installed and unloaded (0 MB idle VRAM). Reloads automatically on next cutout. Click to manage.`
   );
+
+  $effect(() => {
+    try {
+      localStorage.setItem('alphaforge-custom-bg', customBackdropColor);
+    } catch {
+      // ignore storage errors
+    }
+  });
 
   // Auto-close info notices cleanly when enabled (pauses while hovered!)
   $effect(() => {
@@ -236,10 +268,18 @@
         curtain = false;
         engine = {
           ...engine,
+          activeModel: settings.activeModel,
+          loadedModel: settings.activeModel,
           runtimeInstalled: true,
           modelInstalled: true,
           loaded: true,
-          device: { backend: 'Vulkan GPU', name: 'RTX 5070 Ti', description: 'Vulkan', isGpu: true },
+          device: { backend: 'DirectML GPU', name: 'RTX 5070 Ti', description: 'DirectML', isGpu: true },
+          models: engine.models.map((m) => ({
+            ...m,
+            runtimeInstalled: true,
+            modelInstalled: true,
+            ready: true,
+          })),
         };
         demoOriginalSrc = '/__dev_ref_test_image.png';
         demoCutoutSrc = '/__dev_ref_test_cutout.png';
@@ -287,6 +327,7 @@
             error: null,
             relativeSubdir: null,
             inferenceMs: 184,
+            modelUsed: 'Hybrid Fuse (BEN3 + ToonOut)',
             revision: 2,
           },
         ];
@@ -306,6 +347,7 @@
             manualEditCount: 3,
             metadataStripped: false,
             inferenceMs: 184,
+            modelId: 'Hybrid Fuse',
             hasThumb: true,
             createdMs: Date.now() - 180_000,
             updatedMs: Date.now() - 60_000,
@@ -325,13 +367,14 @@
             manualEditCount: 0,
             metadataStripped: true,
             inferenceMs: null,
+            modelId: null,
             hasThumb: true,
             createdMs: Date.now() - 900_000,
             updatedMs: Date.now() - 900_000,
           },
         ];
         selectedId = 'demo-1';
-        showNotice('Demo cutout ready (Test Image.png · 1024×1536) in 184 ms · Vulkan GPU');
+        showNotice('Demo cutout ready (Test Image.png · 1024x1536) in 184 ms · DirectML + Vulkan (Hybrid Fuse)');
       }
     } catch (e) {
       error = String(e);
@@ -736,7 +779,7 @@
   }
 
   async function handleOpenFolder() {
-    const folder = await api.pickFolder('Select folder of PNG, JPG, or WebP images');
+    const folder = await api.pickFolder('Select folder of PNG, JPG, WebP, BMP, or TIFF images');
     if (folder) await handleImportPaths([folder]);
   }
 
@@ -793,7 +836,7 @@
       return;
     }
     busy = true;
-    busyLabel = 'Running ToonOut locally…';
+    busyLabel = `Running ${activeModelShort} locally…`;
     error = '';
     dismissNotice();
     try {
@@ -926,7 +969,7 @@
     if (!activeItem?.hasCutout) return;
     if (!api.desktop) {
       applyDemoEdit(
-        params.solver === 'toonout'
+        params.solver === 'ai'
           ? params.tool === 'erase'
             ? 'AI Erase Object'
             : 'AI Re-Cut Object'
@@ -936,9 +979,9 @@
       );
       return;
     }
-    if (params.solver === 'toonout') {
+    if (params.solver === 'ai') {
       busy = true;
-      busyLabel = 'Running high-res ToonOut AI Re-Cut…';
+      busyLabel = `Running high-res ${activeModelShort} AI Re-Cut…`;
     }
     try {
       const res = await api.applyObjectSelect(
@@ -952,10 +995,45 @@
     } catch (e) {
       error = String(e);
     } finally {
-      if (params.solver === 'toonout') {
+      if (params.solver === 'ai') {
         busy = false;
         busyLabel = '';
       }
+    }
+  }
+
+  async function handlePickObject(normX: number, normY: number, pickMode: ObjectPickMode) {
+    if (!activeItem?.hasCutout) return;
+    if (!api.desktop) {
+      applyDemoEdit(
+        pickMode === 'remove'
+          ? '1-Click Remove Subject'
+          : pickMode === 'addFromBase'
+            ? '1-Click Add Subject'
+            : '1-Click Isolate Subject'
+      );
+      return;
+    }
+    try {
+      const res = await api.applyPickObject(
+        activeItem.id,
+        normX,
+        normY,
+        pickMode,
+        settings.refinement,
+        settings.framing,
+        refineStudio
+      );
+      queue = queue.map((q) => (q.id === res.item.id ? res.item : q));
+      showNotice(
+        pickMode === 'remove'
+          ? 'Removed clicked object component (Ctrl+Z to undo).'
+          : pickMode === 'addFromBase'
+            ? 'Restored clicked subject from AI matte (Ctrl+Z to undo).'
+            : 'Isolated clicked subject component (Ctrl+Z to undo).'
+      );
+    } catch (e) {
+      error = String(e);
     }
   }
 
@@ -1257,16 +1335,28 @@
     if (downloading) return;
     downloading = true;
     error = '';
-    const targets = componentId
+    const requestedIds = !componentId
+      ? ['onnxruntime-dml', 'ben3-fp32', 'visioncpp', 'toonout']
+      : componentId === 'ben3-fp32'
+        ? ['onnxruntime-dml', 'ben3-fp32']
+        : componentId === 'toonout'
+          ? ['visioncpp', 'toonout']
+          : [componentId];
+    const installedSet = new Set(components.filter((c) => c.installed).map((c) => c.spec.id));
+    const targets = componentId && ['onnxruntime-dml', 'visioncpp'].includes(componentId)
       ? [componentId]
-      : components.filter((c) => !c.installed).map((c) => c.spec.id);
+      : requestedIds.filter((id) => !installedSet.has(id));
     try {
       for (const id of targets) {
         const [eng, comps] = await api.installEngineComponent(id);
         engine = eng;
         components = comps;
       }
-      showNotice('ToonOut engine verified and ready locally.');
+      showNotice(
+        componentId
+          ? 'Engine component verified and ready locally.'
+          : 'Hybrid Fuse engine (BEN3 FP32 + ToonOut) verified and ready locally.'
+      );
     } catch (e) {
       error = String(e);
       try {
@@ -1280,6 +1370,11 @@
       downloading = false;
       downloadProgress = null;
     }
+  }
+
+  async function handleSelectModel(modelId: ModelId) {
+    await persistSettings({ ...settings, activeModel: modelId });
+    engine = { ...engine, activeModel: modelId };
   }
 
   async function handleImportComponent(id: string, filename: string) {
@@ -1300,12 +1395,14 @@
     }
   }
 
-  async function handleLoadEngine() {
+  async function handleLoadEngine(modelId?: ModelId) {
     loadingEngine = true;
     error = '';
     try {
-      engine = await api.loadEngine();
-      showNotice(`ToonOut loaded on ${engine.device?.backend ?? 'local device'} (${engine.device?.name ?? ''}).`);
+      engine = await api.loadEngine(modelId ?? settings.activeModel);
+      showNotice(
+        `${activeModelShort} loaded on ${engine.device?.backend ?? 'local device'} (${engine.device?.name ?? ''}).`
+      );
     } catch (e) {
       error = String(e);
     } finally {
@@ -1451,6 +1548,7 @@
     else if (k === 'b' && !refineStudio) backdrop = 'white';
     else if (k === 'c') backdrop = 'maskGray';
     else if (k === 'v') backdrop = 'maskRuby';
+    else if (k === 'x') backdrop = backdrop === 'edgeAudit' ? 'checkerDark' : 'edgeAudit';
     else if (k === 'f') backdrop = nextBackdrop(backdrop);
     else if (k === 's' && activeItem?.hasCutout) compare = compare === 'split' ? 'result' : 'split';
     else if (k === 'l') {
@@ -1532,6 +1630,7 @@
           {refineStudio}
           stripMetadata={settings.export.stripMetadata}
           bind:backdrop
+          bind:customBackdropColor
           bind:compare
           bind:loupe
           bind:activeTool
@@ -1585,6 +1684,7 @@
           onwandpreview={handleMagicWandPreview}
           onquickselect={handleQuickSelect}
           onobjectselect={handleObjectSelect}
+          onpickobject={handlePickObject}
           onsoftenedge={handleSoftenEdge}
           onrefineedge={handleRefineEdge}
           ondefringebrush={handleDefringeBrush}
@@ -1659,6 +1759,7 @@
           <InspectorPanel
             item={activeItem}
             mode={settings.mode}
+            activeModel={settings.activeModel}
             refinement={settings.refinement}
             framing={settings.framing}
             exportCfg={settings.export}
@@ -1668,6 +1769,7 @@
             onrefinechange={(r) => scheduleLivePreview(r, settings.framing)}
             onframingchange={(f) => scheduleLivePreview(settings.refinement, f)}
             onexportchange={(ex) => void persistSettings({ ...settings, export: ex })}
+            onselectmodel={(m) => void handleSelectModel(m)}
             onenterrefine={() => void enterRefineStudio()}
             onprocess={handleProcessActive}
             onsave={() => void handleSaveActive()}
@@ -1764,6 +1866,7 @@
             onpause={() => void api.pauseEngineDownload()}
             onload={handleLoadEngine}
             onunload={handleUnloadEngine}
+            onselectmodel={(m) => void handleSelectModel(m)}
           />
         {/if}
       </Drawer>

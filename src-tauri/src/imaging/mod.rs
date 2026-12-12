@@ -3,6 +3,7 @@
 pub mod cleanup;
 pub mod defringe;
 pub mod edge_brushes;
+pub mod edge_reconstruct;
 pub mod encode;
 pub mod guided_filter;
 pub mod history;
@@ -10,8 +11,11 @@ pub mod oklab;
 pub mod psd;
 pub mod refine;
 pub mod selection;
+pub mod tiling;
 
+use image::{ImageDecoder, ImageReader};
 use serde::{Deserialize, Serialize};
+use std::io::Cursor;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +48,15 @@ pub enum PngCompression {
     #[default]
     Fast,
     Smallest,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum InferenceQuality {
+    Standard,
+    #[default]
+    HdAutoTile,
+    UltraTile,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -83,11 +96,23 @@ pub struct RefinementSettings {
     #[serde(default)]
     pub smart_choke: f32, // 0.0..=1.0 color-aware edge choke
     #[serde(default = "default_clean_haze")]
-    pub clean_haze: f32, // 0.0..=0.20 alpha noise floor (default 3%)
+    pub clean_haze: f32, // 0.0..=0.20 alpha noise floor (default 4%)
     #[serde(default = "default_remove_islands")]
     pub remove_islands: f32, // 0.0..=5.0 % area CCL despeckle (default 0.3%)
     #[serde(default = "default_true")]
     pub guided_upsample: bool,
+    #[serde(default = "default_edge_reconstruct")]
+    pub edge_reconstruct: f32, // 0.0..=1.0 Stage-2 full-res linear dual-scale guided matting
+    #[serde(default = "default_detail_preserve")]
+    pub detail_preserve: f32, // 0.0..=1.0 thin hair wisp & fine tip protection
+    #[serde(default = "default_anti_jag")]
+    pub anti_jag: f32, // 0.0..=1.0 thin-strand-protected contour anti-jag smoothing
+    #[serde(default)]
+    pub cutout_strength: i8, // -100..=100 bipolar mask contrast curve (AlphaCut-maxxing)
+    #[serde(default)]
+    pub inference_quality: InferenceQuality,
+    #[serde(default)]
+    pub flip_ensemble: bool, // 2x horizontal Flip-TTA for hair/glass edges
     #[serde(default)]
     pub shift_edge: f32, // -5.0..=5.0 px
     #[serde(default)]
@@ -107,13 +132,22 @@ fn default_defringe_strength() -> f32 {
     0.85
 }
 fn default_halo_killer() -> f32 {
-    0.35
+    0.45
 }
 fn default_clean_haze() -> f32 {
-    0.03
+    0.04
 }
 fn default_remove_islands() -> f32 {
     0.3
+}
+fn default_edge_reconstruct() -> f32 {
+    0.70
+}
+fn default_detail_preserve() -> f32 {
+    0.75
+}
+fn default_anti_jag() -> f32 {
+    0.55
 }
 
 impl Default for RefinementSettings {
@@ -121,11 +155,17 @@ impl Default for RefinementSettings {
         Self {
             defringe_enabled: true,
             defringe_strength: 0.85,
-            halo_killer: 0.35,
+            halo_killer: 0.45,
             smart_choke: 0.0,
-            clean_haze: 0.03,
+            clean_haze: 0.04,
             remove_islands: 0.3,
             guided_upsample: true,
+            edge_reconstruct: 0.70,
+            detail_preserve: 0.75,
+            anti_jag: 0.55,
+            cutout_strength: 0,
+            inference_quality: InferenceQuality::HdAutoTile,
+            flip_ensemble: false,
             shift_edge: 0.0,
             feather: 0.0,
             smooth: 0,
@@ -239,20 +279,64 @@ pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    pub source_alpha: Option<Vec<u8>>,
 }
 
+/// Decodes PNG, JPEG, WebP, BMP, or TIFF bytes with a 16384px / 50 MP safety limit,
+/// auto-applies EXIF orientation before inference, and preserves any pre-existing transparency.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("Could not decode image (supported: PNG, JPG, WebP): {e}"))?;
-    let rgb_img = img.to_rgb8();
-    let (width, height) = rgb_img.dimensions();
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Could not read image header: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Could not decode image (PNG, JPG, WebP, BMP, TIFF): {e}"))?;
+    let (dim_w, dim_h) = decoder.dimensions();
+    if dim_w == 0 || dim_h == 0 {
+        return Err("Image has zero dimensions.".into());
+    }
+    if u64::from(dim_w) * u64::from(dim_h) > 50_000_000 {
+        return Err("Image exceeds 50 megapixels limit.".into());
+    }
+
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Could not decode image pixels: {e}"))?;
+    img.apply_orientation(orientation);
+
+    let has_alpha = img.color().has_alpha();
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return Err("Image has zero dimensions.".into());
     }
+    let raw = rgba.into_raw();
+    let n = (width as usize) * (height as usize);
+    let mut rgb = Vec::with_capacity(n * 3);
+    let mut any_transparent = false;
+    let mut alpha_buf = if has_alpha { Some(Vec::with_capacity(n)) } else { None };
+    for px in raw.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+        if let Some(ref mut ab) = alpha_buf {
+            if px[3] < 255 {
+                any_transparent = true;
+            }
+            ab.push(px[3]);
+        }
+    }
+
     Ok(DecodedImage {
         width,
         height,
-        rgb: rgb_img.into_raw(),
+        rgb,
+        source_alpha: if any_transparent { alpha_buf } else { None },
     })
 }
 
@@ -270,5 +354,41 @@ pub fn parse_hex_rgb(hex: &str) -> [u8; 3] {
         [r, g, b]
     } else {
         [255, 255, 255]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn preserves_source_alpha_and_decodes_bmp() {
+        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(4, 4);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = if x < 2 && y < 2 {
+                Rgba([255, 0, 0, 128])
+            } else {
+                Rgba([0, 255, 0, 255])
+            };
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let dec = decode_image_bytes(&png_bytes).unwrap();
+        assert_eq!(dec.width, 4);
+        assert_eq!(dec.height, 4);
+        let sa = dec.source_alpha.expect("partial alpha must be preserved");
+        assert_eq!(sa[0], 128);
+        assert_eq!(sa[15], 255);
+
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(img).to_rgb8())
+            .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+        let dec_bmp = decode_image_bytes(&bmp_bytes).unwrap();
+        assert_eq!(dec_bmp.width, 4);
+        assert!(dec_bmp.source_alpha.is_none());
     }
 }

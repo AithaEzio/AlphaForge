@@ -1,8 +1,8 @@
-//! Portable folder layout, persistent settings, history, bounded 64 MB LRU cache,
+//! Portable folder layout, persistent settings, history, bounded 32 MB LRU cache,
 //! and active image editing session state.
 
 use crate::{
-    engine::{DevicePreference, EngineManager},
+    engine::{DevicePreference, EngineManager, ModelId},
     engagement,
     imaging::{
         encode::encode_png_rgb,
@@ -16,7 +16,6 @@ use crate::{
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -83,6 +82,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub mode: OperationMode,
     #[serde(default)]
+    pub active_model: ModelId,
+    #[serde(default)]
     pub device: DevicePreference,
     #[serde(default = "default_idle_secs")]
     pub idle_unload_secs: u64,
@@ -118,6 +119,7 @@ impl Default for AppSettings {
             notice_duration_secs: 10,
             preview_quality: PreviewQuality::Native,
             mode: OperationMode::RemoveBg,
+            active_model: ModelId::Hybrid,
             device: DevicePreference::Auto,
             idle_unload_secs: 60,
             refinement: RefinementSettings::default(),
@@ -163,6 +165,7 @@ pub struct LoadedImageSummary {
     pub error: Option<String>,
     pub relative_subdir: Option<String>,
     pub inference_ms: Option<u64>,
+    pub model_used: Option<String>,
     pub revision: u64,
 }
 
@@ -185,6 +188,7 @@ pub struct QueueItem {
     pub output_path: Option<PathBuf>,
     pub error: Option<String>,
     pub inference_ms: Option<u64>,
+    pub model_used: Option<String>,
     pub has_cutout: bool,
     pub revision: u64,
     /// Optional per-item refinement override
@@ -214,6 +218,7 @@ impl QueueItem {
             error: self.error.clone(),
             relative_subdir: self.relative_subdir.as_ref().map(|p| p.display().to_string()),
             inference_ms: self.inference_ms,
+            model_used: self.model_used.clone(),
             revision: self.revision,
         }
     }
@@ -240,6 +245,7 @@ pub struct ActiveSession {
     pub preview_cropped_original_png: Option<Vec<u8>>,
     pub preview_cutout_png: Option<Vec<u8>>,
     pub preview_mask_png: Option<Vec<u8>>,
+    pub preview_audit_png: Option<Vec<u8>>,
 }
 
 /// Bounded byte-budget LRU cache for thumbnails (capped at ~64 MB).
@@ -287,12 +293,12 @@ pub struct AppState {
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub models_dir: PathBuf,
+    pub ort_runtime_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub temp_dir: PathBuf,
     pub settings: Mutex<AppSettings>,
     pub sessions: SessionStore,
     pub queue: Mutex<Vec<QueueItem>>,
-    pub queue_order_index: Mutex<HashMap<String, usize>>,
     pub active: Mutex<Option<ActiveSession>>,
     pub thumbs: Mutex<ByteLruCache>,
     pub engine: Arc<EngineManager>,
@@ -321,17 +327,47 @@ impl AppState {
     pub fn new(root: PathBuf) -> Self {
         let data_dir = root.join("data");
         let models_dir = root.join("models");
+        let ort_runtime_dir = root.join("runtime").join("onnxruntime");
         let runtime_dir = root.join("runtime").join("visioncpp");
         let temp_dir = root.join("temp");
-        for d in [&data_dir, &models_dir, &runtime_dir, &temp_dir, &root.join("logs")] {
+        for d in [
+            &data_dir,
+            &models_dir,
+            &ort_runtime_dir,
+            &runtime_dir,
+            &temp_dir,
+            &root.join("logs"),
+        ] {
             let _ = fs::create_dir_all(d);
         }
 
-        let settings = load_json::<AppSettings>(&data_dir.join("settings.json")).unwrap_or_default();
+        let settings_path = data_dir.join("settings.json");
+        let raw_settings = fs::read(&settings_path).ok();
+        let mut settings = raw_settings
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<AppSettings>(b).ok())
+            .unwrap_or_default();
+
+        // Seamless v1.0 -> v2.0 upgrade: if user had an old settings.json without activeModel
+        // and already installed ToonOut (with no BEN3 weights yet), keep ToonOut active so it works out of the box.
+        let had_model_field = raw_settings
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(|s| s.contains("\"activeModel\""));
+        if !had_model_field
+            && models_dir.join(ModelId::ToonOut.filename()).is_file()
+            && crate::download::find_visioncpp_dll(&runtime_dir).is_some()
+            && !models_dir.join(ModelId::Ben3Fp32.filename()).is_file()
+        {
+            settings.active_model = ModelId::ToonOut;
+        }
+
         let sessions = SessionStore::new(&data_dir);
         let engine = Arc::new(EngineManager::new(
+            ort_runtime_dir.clone(),
             runtime_dir.clone(),
             models_dir.clone(),
+            settings.active_model,
             settings.idle_unload_secs,
         ));
         let engagement = Arc::new(engagement::Service::new(data_dir.clone()));
@@ -340,14 +376,14 @@ impl AppState {
             root,
             data_dir,
             models_dir,
+            ort_runtime_dir,
             runtime_dir,
             temp_dir,
             settings: Mutex::new(settings),
             sessions,
             queue: Mutex::new(Vec::new()),
-            queue_order_index: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
-            thumbs: Mutex::new(ByteLruCache::new(64 * 1024 * 1024)),
+            thumbs: Mutex::new(ByteLruCache::new(32 * 1024 * 1024)),
             engine,
             engagement,
             download_cancel: Arc::new(AtomicBool::new(false)),
@@ -369,6 +405,7 @@ impl AppState {
 
     pub fn save_settings(&self, updated: AppSettings) -> Result<AppSettings, String> {
         self.engine.set_idle_timeout(updated.idle_unload_secs);
+        self.engine.set_active_model(updated.active_model);
         save_json_atomic(&self.data_dir.join("settings.json"), &updated)?;
         let mut guard = self.settings.lock().map_err(|_| "Settings lock failed")?;
         *guard = updated.clone();
@@ -386,15 +423,16 @@ impl AppState {
     }
 }
 
-fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::io::Write;
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let mut f = fs::File::create(&tmp)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Could not flush {}: {e}", path.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     Ok(())
 }

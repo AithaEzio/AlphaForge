@@ -15,6 +15,8 @@ import {
   type FramingSettings,
   type LoadedImageSummary,
   type MagicWandParams,
+  type ModelId,
+  type ObjectPickMode,
   type ObjectSelectParams,
   type OpenSessionResult,
   type OperationMode,
@@ -38,7 +40,7 @@ export function sessionThumbUrl(id: string, updatedMs: number): string {
 }
 
 export function previewUrl(
-  kind: 'original' | 'original_cropped' | 'cutout' | 'mask',
+  kind: 'original' | 'original_cropped' | 'cutout' | 'mask' | 'audit',
   id: string,
   revision: number
 ): string {
@@ -58,14 +60,61 @@ export async function getBootstrap(): Promise<BootstrapPayload> {
       settings: saved,
       gpus: [{ index: 0, name: 'Preview Mode GPU', vendor: 'NVIDIA', vendorId: 0x10de, vramMb: 16384, isDiscrete: true }],
       engine: {
+        activeModel: saved.activeModel,
+        loadedModel: null,
         runtimeInstalled: false,
         modelInstalled: false,
         loaded: false,
         device: null,
-        runtimePath: 'runtime/visioncpp/visioncpp.dll',
-        modelPath: 'models/BiRefNet-ToonOut-F16.gguf',
+        fallbackReason: null,
+        runtimePath: 'runtime/onnxruntime/onnxruntime.dll',
+        modelPath: 'models/BEN3+ToonOut',
         lastInferenceMs: null,
         lastLoadMs: null,
+        models: [
+          {
+            id: 'hybrid',
+            name: 'Hybrid Fuse (BEN3 + ToonOut)',
+            shortName: 'Hybrid Fuse',
+            runtimeId: 'both',
+            componentId: 'hybrid',
+            runtimeInstalled: false,
+            modelInstalled: false,
+            ready: false,
+            recommended: true,
+            description: 'Default topology-gated consensus combining BEN3 pocket removal with ToonOut anime lineart',
+            sizeMb: 832,
+            license: 'MIT + DINOv3',
+          },
+          {
+            id: 'ben3-fp32',
+            name: 'BEN3 Selected-Head (FP32)',
+            shortName: 'BEN3 FP32',
+            runtimeId: 'onnxruntime-dml',
+            componentId: 'ben3-fp32',
+            runtimeInstalled: false,
+            modelInstalled: false,
+            ready: false,
+            recommended: false,
+            description: 'DINOv3-B/16 selected-head matting model (best standalone accuracy & fine hair details)',
+            sizeMb: 412,
+            license: 'MIT + DINOv3',
+          },
+          {
+            id: 'toonout',
+            name: 'ToonOut (BiRefNet F16)',
+            shortName: 'ToonOut',
+            runtimeId: 'visioncpp',
+            componentId: 'toonout',
+            runtimeInstalled: false,
+            modelInstalled: false,
+            ready: false,
+            recommended: false,
+            description: 'Classic 2D anime lineart specialist via Vulkan GGUF runtime',
+            sizeMb: 420,
+            license: 'MIT',
+          },
+        ],
       },
       components: [],
       history: [],
@@ -91,8 +140,8 @@ export async function getEngineStatus(): Promise<[EngineRuntimeSnapshot, Compone
   return invoke('engine_status');
 }
 
-export async function loadEngine(): Promise<EngineRuntimeSnapshot> {
-  return invoke('engine_load');
+export async function loadEngine(modelId?: ModelId): Promise<EngineRuntimeSnapshot> {
+  return invoke('engine_load', { modelId: modelId ?? null });
 }
 
 export async function unloadEngine(): Promise<EngineRuntimeSnapshot> {
@@ -117,8 +166,13 @@ export async function pickImages(): Promise<string[] | null> {
   if (!desktop) return null;
   const chosen = await openDialog({
     multiple: true,
-    title: 'Open PNG, JPG, or WebP images',
-    filters: [{ name: 'Images (.png, .jpg, .webp)', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    title: 'Open PNG, JPG, WebP, BMP, or TIFF images',
+    filters: [
+      {
+        name: 'Images (.png, .jpg, .webp, .bmp, .tif)',
+        extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff'],
+      },
+    ],
   });
   if (!chosen) return null;
   return Array.isArray(chosen) ? chosen : [chosen];
@@ -132,7 +186,14 @@ export async function pickFolder(title = 'Select image folder'): Promise<string 
 
 export async function pickComponentFile(filename: string): Promise<string | null> {
   if (!desktop) return null;
-  const ext = filename.endsWith('.zip') ? ['zip'] : ['gguf'];
+  const lower = filename.toLowerCase();
+  const ext = lower.endsWith('.onnx')
+    ? ['onnx']
+    : lower.endsWith('.nupkg')
+      ? ['nupkg', 'zip']
+      : lower.endsWith('.zip')
+        ? ['zip']
+        : ['gguf'];
   const chosen = await openDialog({
     multiple: false,
     title: `Import ${filename}`,
@@ -252,6 +313,26 @@ export async function applyObjectSelect(
   refineStudio = true
 ): Promise<ProcessResult> {
   return invoke('apply_object_select', { itemId, params, refinement, framing, refineStudio });
+}
+
+export async function applyPickObject(
+  itemId: string,
+  normX: number,
+  normY: number,
+  mode: ObjectPickMode,
+  refinement: RefinementSettings,
+  framing: FramingSettings,
+  refineStudio = true
+): Promise<ProcessResult> {
+  return invoke('apply_pick_object', {
+    itemId,
+    normX,
+    normY,
+    mode,
+    refinement,
+    framing,
+    refineStudio,
+  });
 }
 
 export async function applyKeepMainSubject(

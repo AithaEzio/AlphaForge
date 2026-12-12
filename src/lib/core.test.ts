@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  EDGE_PRESETS,
   defaultExport,
   defaultFraming,
   defaultSettings,
@@ -30,17 +31,24 @@ describe('AlphaForge core logic', () => {
     const s = defaultSettings();
     expect(s.theme).toBe('dark');
     expect(s.mode).toBe('removeBg');
+    expect(s.activeModel).toBe('hybrid');
     expect(s.previewQuality).toBe('native');
     expect(s.autoCloseNotices).toBe(true);
     expect(s.noticeDurationSecs).toBe(10);
     expect(s.export.format).toBe('png');
     expect(s.export.keepColorProfile).toBe(true);
     expect(s.refinement.defringeEnabled).toBe(true);
-    expect(s.refinement.haloKiller).toBe(0.35);
-    expect(s.refinement.cleanHaze).toBe(0.03);
+    expect(s.refinement.haloKiller).toBe(0.45);
+    expect(s.refinement.cleanHaze).toBe(0.04);
     expect(s.refinement.removeIslands).toBe(0.3);
     expect(s.refinement.smartChoke).toBe(0);
     expect(s.refinement.guidedUpsample).toBe(true);
+    expect(s.refinement.edgeReconstruct).toBe(0.7);
+    expect(s.refinement.detailPreserve).toBe(0.75);
+    expect(s.refinement.antiJag).toBe(0.55);
+    expect(s.refinement.cutoutStrength).toBe(0);
+    expect(s.refinement.inferenceQuality).toBe('hd-auto-tile');
+    expect(s.refinement.flipEnsemble).toBe(false);
 
     // Deep-merging older partial settings never leaves new refinement fields undefined
     const upgraded = mergeSettings({
@@ -48,10 +56,18 @@ describe('AlphaForge core logic', () => {
       refinement: { defringeEnabled: true, defringeStrength: 0.7 } as AppSettings['refinement'],
     });
     expect(upgraded.theme).toBe('neon');
+    expect(upgraded.activeModel).toBe('hybrid');
     expect(upgraded.refinement.defringeStrength).toBe(0.7);
-    expect(upgraded.refinement.haloKiller).toBe(0.35);
-    expect(upgraded.refinement.cleanHaze).toBe(0.03);
+    expect(upgraded.refinement.haloKiller).toBe(0.45);
+    expect(upgraded.refinement.cleanHaze).toBe(0.04);
     expect(upgraded.refinement.removeIslands).toBe(0.3);
+    expect(upgraded.refinement.edgeReconstruct).toBe(0.7);
+    expect(upgraded.refinement.detailPreserve).toBe(0.75);
+    expect(upgraded.refinement.antiJag).toBe(0.55);
+    expect(upgraded.refinement.cutoutStrength).toBe(0);
+    expect(upgraded.refinement.inferenceQuality).toBe('hd-auto-tile');
+    expect(EDGE_PRESETS.fineHair.patch.detailPreserve).toBe(0.95);
+    expect(EDGE_PRESETS.rawModel.patch.edgeReconstruct).toBe(0);
     expect(defaultFraming().blurRadius).toBe(16);
     expect(defaultFraming().outlineWidth).toBe(0);
     expect(defaultExport().jpgQuality).toBe(95);
@@ -84,9 +100,12 @@ describe('AlphaForge core logic', () => {
     expect(nextBackdrop('checkerDark')).toBe('checkerLight');
     expect(nextBackdrop('checkerLight')).toBe('black');
     expect(nextBackdrop('black')).toBe('white');
-    expect(nextBackdrop('white')).toBe('maskGray');
+    expect(nextBackdrop('white')).toBe('green');
+    expect(nextBackdrop('green')).toBe('custom');
+    expect(nextBackdrop('custom')).toBe('maskGray');
     expect(nextBackdrop('maskGray')).toBe('maskRuby');
-    expect(nextBackdrop('maskRuby')).toBe('checkerDark');
+    expect(nextBackdrop('maskRuby')).toBe('edgeAudit');
+    expect(nextBackdrop('edgeAudit')).toBe('checkerDark');
   });
 
   it('matches help topics across keywords', () => {

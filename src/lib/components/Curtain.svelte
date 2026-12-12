@@ -60,14 +60,14 @@
       <p>Lossless cutouts. Zero bloat. Local speed.</p>
     </div>
     <div class="curtain-launch">
-      <span class="eyebrow">LOCAL ANIME MATTING STUDIO</span>
+      <span class="eyebrow">LOCAL AI MATTING STUDIO</span>
       <div class="startup-progress" role="status" aria-live="polite">
-        <span>{attention ? 'ToonOut engine setup available' : workspaceReady ? 'Ready to forge clean alpha' : 'Opening your workspace…'}</span>
+        <span>{attention ? 'AI engine setup available' : workspaceReady ? 'Ready to forge clean alpha' : 'Opening your workspace…'}</span>
         <progress max="100" value={progress} aria-label="Startup checks"></progress>
       </div>
       <div class="startup-checks">
         <span class:complete={workspaceReady}><i></i>Workspace <b>{workspaceReady ? 'Ready' : 'Preparing'}</b></span>
-        <span class:complete={engineReady} class:attention><i></i>ToonOut Engine <b>{engineLabel}</b></span>
+        <span class:complete={engineReady} class:attention><i></i>AI Engine <b>{engineLabel}</b></span>
       </div>
       <button class="curtain-skip" bind:this={skip} onclick={onclose}>
         {attention ? 'Open workspace (Setup in Engine)' : 'Open workspace'}

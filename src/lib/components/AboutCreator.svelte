@@ -41,7 +41,7 @@
   <img src="/logo.png" alt="AlphaForge logo" />
   <div>
     <h3>AlphaForge <span>v{appVersion}</span></h3>
-    <p>Lossless local anime background removal and metadata stripping powered by ToonOut.</p>
+    <p>Lossless local AI anime background removal and metadata stripping powered by BEN3 &amp; ToonOut.</p>
     <small>
       Company:
       <button
@@ -76,6 +76,18 @@
 <section class="settings-section">
   <h3>Open-Source Model & Runtime Credits</h3>
   <p>
+    <strong>BEN3</strong> (DINOv3-B/16 matting, MIT / Meta DINOv3 License) by Prama LLC ·
+    <a class="inline-link" href="https://huggingface.co/PramaLLC/BEN3" target="_blank" rel="noreferrer">HuggingFace</a>
+  </p>
+  <p>
+    <strong>AlphaCut-maxxing</strong> (Selected-head BEN3 FP32 ONNX &amp; interactive UX inspiration) by Studio Yebisu ·
+    <a class="inline-link" href="https://github.com/yebisu0529-ship-it/AlphaCut-maxxing" target="_blank" rel="noreferrer">GitHub</a>
+  </p>
+  <p>
+    <strong>ONNX Runtime DirectML</strong> (MIT) by Microsoft ·
+    <a class="inline-link" href="https://onnxruntime.ai" target="_blank" rel="noreferrer">Website</a>
+  </p>
+  <p>
     <strong>ToonOut</strong> (BiRefNet anime fine-tune, MIT) by Matteo Muratori &amp; Joël Seytre ·
     <a class="inline-link" href="https://github.com/MatteoKartoon/BiRefNet" target="_blank" rel="noreferrer">GitHub</a>
   </p>
@@ -85,7 +97,7 @@
     <a class="inline-link" href="https://huggingface.co/Acly/BiRefNet-toonout-GGUF" target="_blank" rel="noreferrer">HuggingFace</a>
   </p>
   <p>
-    <strong>Foreground Defringing</strong> inspired by Forte &amp; Pitié (2021) Approximate Fast Foreground Colour Estimation &amp; He &amp; Sun Fast Guided Filter.
+    <strong>Stage-2 Edge Reconstruction &amp; Defringing</strong> inspired by Forte &amp; Pitié (2021) Approximate Fast Foreground Colour Estimation &amp; He &amp; Sun Fast Guided Filter.
   </p>
 </section>
 

@@ -27,6 +27,7 @@
     Redo2,
     Check,
     Layers,
+    Activity,
     AlertCircle,
     CheckCircle2,
   } from 'lucide-svelte';
@@ -43,6 +44,7 @@
     type DefringeSampleMode,
     type LoadedImageSummary,
     type MagicWandParams,
+    type ObjectPickMode,
     type ObjectSelectParams,
     type ObjectShape,
     type ObjectSolver,
@@ -60,6 +62,7 @@
     refineStudio = false,
     stripMetadata,
     backdrop = $bindable<BackdropMode>('checkerDark'),
+    customBackdropColor = $bindable('#1e293b'),
     compare = $bindable<CompareMode>('result'),
     loupe = $bindable(false),
     activeTool = $bindable<SelectionTool>('pan'),
@@ -113,6 +116,7 @@
     onwandpreview,
     onquickselect,
     onobjectselect,
+    onpickobject,
     onsoftenedge,
     onrefineedge,
     ondefringebrush,
@@ -133,6 +137,7 @@
     refineStudio?: boolean;
     stripMetadata: boolean;
     backdrop: BackdropMode;
+    customBackdropColor?: string;
     compare: CompareMode;
     loupe: boolean;
     activeTool: SelectionTool;
@@ -186,6 +191,7 @@
     onwandpreview: (params: MagicWandParams) => Promise<string | null>;
     onquickselect: (params: QuickSelectParams) => void;
     onobjectselect: (params: ObjectSelectParams) => void;
+    onpickobject: (normX: number, normY: number, mode: ObjectPickMode) => void;
     onsoftenedge: (params: SoftenEdgeParams) => void;
     onrefineedge: (params: RefineEdgeParams) => void;
     ondefringebrush: (params: DefringeBrushParams) => void;
@@ -288,6 +294,9 @@
   const maskSrc = $derived(
     demoMaskSrc || (item && item.hasCutout ? previewUrl('mask', item.id, item.revision) : '')
   );
+  const auditSrc = $derived(
+    demoCutoutSrc || (item && item.hasCutout ? previewUrl('audit', item.id, item.revision) : '')
+  );
 
   const stageBgClass = $derived(
     backdrop === 'checkerLight'
@@ -296,7 +305,14 @@
         ? 'bg-solid-black'
         : backdrop === 'white'
           ? 'bg-solid-white'
-          : 'bg-checker-dark'
+          : backdrop === 'green'
+            ? 'bg-solid-green'
+            : backdrop === 'custom'
+              ? ''
+              : 'bg-checker-dark'
+  );
+  const stageBgStyle = $derived(
+    backdrop === 'custom' ? `background: ${customBackdropColor};` : ''
   );
 
   // True layout dimensions (avoids Chromium's blurry CSS transform:scale rasterization & fixes Auto-Crop aspect!)
@@ -523,6 +539,14 @@
       wandOverlayUrl = null;
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     } else if (activeTool === 'object') {
+      if (objectShape === 'click') {
+        onpickobject(
+          pt[0],
+          pt[1],
+          e.shiftKey ? 'addFromBase' : effectiveAction === 'erase' ? 'remove' : 'keepOnly'
+        );
+        return;
+      }
       objectDragging = true;
       if (objectShape === 'box') {
         boxStart = pt;
@@ -852,7 +876,7 @@
         </button>
       {:else}
         {#if item?.inferenceMs}
-          <span class="state-tag ok" use:tooltip={'ToonOut neural inference latency on your local hardware.'}>
+          <span class="state-tag ok" use:tooltip={'Local AI neural inference latency.'}>
             {formatMs(item.inferenceMs)}
           </span>
         {/if}
@@ -953,6 +977,7 @@
   <div
     bind:this={stageEl}
     class="stage-viewport {item ? stageBgClass : ''}"
+    style={item ? stageBgStyle : ''}
     onwheel={handleWheel}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
@@ -973,7 +998,7 @@
             <strong>Metadata Only mode:</strong> strips ComfyUI prompts, workflows, and EXIF chunks byte-losslessly.<br />
             Image pixels are <strong>never decoded or re-encoded</strong>.
           {:else if mode === 'bgAndStripMeta'}
-            <strong>BG + Strip Meta mode:</strong> runs local ToonOut anime background removal.<br />
+            <strong>BG + Strip Meta mode:</strong> runs local BEN3 / ToonOut background removal.<br />
             Strips all prompt/workflow metadata while keeping subject pixels <strong>100% lossless</strong>.
           {:else}
             Drop CircleStone Anima illustrations, folders, or paste with <kbd>Ctrl+V</kbd>.<br />
@@ -984,7 +1009,7 @@
           <button
             class="primary"
             onclick={onopenfiles}
-            use:tooltip={'Choose .png, .jpg, or .webp files from disk · Ctrl+O'}
+            use:tooltip={'Choose PNG, JPG, WebP, BMP, or TIFF files from disk · Ctrl+O'}
           >
             <ImagePlus size={16} /> Open images
           </button>
@@ -1004,9 +1029,9 @@
           </button>
         </div>
         <div class="format-pills">
-          <span>Import: .PNG · .JPG · .WEBP</span>
+          <span>Import: .PNG · .JPG · .WEBP · .BMP · .TIFF</span>
           <span>Export: .PNG · .WEBP · .JPG · .PSD</span>
-          <span>100% Local · ToonOut F16</span>
+          <span>100% Local · BEN3 + ToonOut</span>
         </div>
       </div>
     {:else}
@@ -1037,6 +1062,8 @@
             class="ruby-overlay"
             style="-webkit-mask-image: url('{maskSrc}'); mask-image: url('{maskSrc}');"
           ></div>
+        {:else if backdrop === 'edgeAudit'}
+          <img src={auditSrc} alt="Edge audit overlay" class="layer-img" draggable="false" />
         {:else if compare === 'split'}
           <img src={cutoutSrc} alt="Cutout preview" class="layer-img" draggable="false" />
           <div class="split-before" style="clip-path: inset(0 {(1 - splitPos) * 100}% 0 0);">
@@ -1099,15 +1126,24 @@
         </div>
       {/if}
 
+      <!-- Edge Audit Floating Legend -->
+      {#if item.hasCutout && backdrop === 'edgeAudit' && !showingOriginalOnly && mode !== 'metadataOnly'}
+        <div class="edge-audit-legend" role="status" aria-label="Edge audit legend">
+          <span class="leg-item"><i class="haze"></i> Haze</span>
+          <span class="leg-item"><i class="aa"></i> Smooth AA</span>
+          <span class="leg-item"><i class="harsh"></i> Harsh / Jagged</span>
+        </div>
+      {/if}
+
       <!-- 400% Magnifying Loupe -->
       {#if pointerIn && loupe && !canEditOnCanvas && !panning && !draggingSplit}
         <div
           class="loupe-lens {stageBgClass}"
-          style="left: {Math.min(viewW - 160, cursorX + 18)}px; top: {Math.max(12, cursorY - 156)}px;"
+          style="left: {Math.min(viewW - 160, cursorX + 18)}px; top: {Math.max(12, cursorY - 156)}px;{stageBgStyle}"
         >
           <div
             class="loupe-img"
-            style="background-image: url('{showingOriginalOnly ? originalSrc : backdrop === 'maskGray' ? maskSrc : cutoutSrc}'); background-position: {normX * 100}% {normY * 100}%; background-size: 400%;"
+            style="background-image: url('{showingOriginalOnly ? originalSrc : backdrop === 'maskGray' ? maskSrc : backdrop === 'edgeAudit' ? auditSrc : cutoutSrc}'); background-position: {normX * 100}% {normY * 100}%; background-size: 400%;"
           ></div>
           <span class="loupe-tag">400%</span>
         </div>
@@ -1164,6 +1200,29 @@
         </button>
         <button
           class="swatch-btn"
+          aria-label="Chroma green backdrop"
+          class:active={backdrop === 'green'}
+          onclick={() => (backdrop = 'green')}
+          use:tooltip={'Inspect on Chroma Green (#00b140) to spot fine semi-transparent wisps'}
+        >
+          <span class="swatch-dot" style="background: #00b140;"></span>
+        </button>
+        <label
+          class="custom-swatch-wrap"
+          class:active={backdrop === 'custom'}
+          use:tooltip={`Custom inspection color (${customBackdropColor}) · Click to pick any hue`}
+        >
+          <input
+            type="color"
+            aria-label="Custom inspection backdrop color"
+            bind:value={customBackdropColor}
+            oninput={() => (backdrop = 'custom')}
+            onclick={() => (backdrop = 'custom')}
+          />
+          <span class="swatch-dot" style="background: {customBackdropColor};"></span>
+        </label>
+        <button
+          class="swatch-btn"
           aria-label="Grayscale alpha mask view"
           class:active={backdrop === 'maskGray'}
           onclick={() => (backdrop = 'maskGray')}
@@ -1179,6 +1238,15 @@
           use:tooltip={'Ruby mask overlay over original image · V'}
         >
           <span class="swatch-dot" style="background: #ff3fa4;"></span>
+        </button>
+        <button
+          class="swatch-btn"
+          aria-label="Edge Audit heatmap"
+          class:active={backdrop === 'edgeAudit'}
+          onclick={() => (backdrop = backdrop === 'edgeAudit' ? 'checkerDark' : 'edgeAudit')}
+          use:tooltip={'Edge Audit diagnostic (Cyan = Haze · Green = Smooth AA · Red = Harsh/Jagged) · X'}
+        >
+          <Activity size={14} />
         </button>
 
         <div class="divider"></div>

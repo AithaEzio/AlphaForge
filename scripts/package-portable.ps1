@@ -43,13 +43,14 @@ $zipPath = Join-Path $distRoot "AlphaForge-$version-Windows-x64.zip"
 if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 
-foreach ($sub in '', 'data', 'models', 'runtime\visioncpp', 'logs', 'temp') {
+foreach ($sub in '', 'data', 'models', 'runtime\onnxruntime', 'runtime\visioncpp', 'logs', 'temp') {
     New-Item -ItemType Directory -Path (Join-Path $outDir $sub) -Force | Out-Null
 }
 
 Copy-Item "$root\src-tauri\target\release\AlphaForge.exe" "$outDir\AlphaForge.exe"
 Copy-Item "$root\README.md" "$outDir\README.md"
 if (Test-Path "$root\LICENSE") { Copy-Item "$root\LICENSE" "$outDir\LICENSE" }
+if (Test-Path "$root\src-tauri\licenses") { Copy-Item "$root\src-tauri\licenses" "$outDir\licenses" -Recurse }
 
 Compress-Archive -Path $outDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
 

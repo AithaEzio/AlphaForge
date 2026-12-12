@@ -19,14 +19,18 @@
   import SliderControl from './SliderControl.svelte';
   import FramingSection from './FramingSection.svelte';
   import {
+    EDGE_PRESETS,
     defaultExport,
     defaultRefinement,
     isJpgAlphaWarningActive,
     formatBytes,
+    type EdgePresetId,
     type ExportFormat,
     type ExportSettings,
     type FramingSettings,
+    type InferenceQuality,
     type LoadedImageSummary,
+    type ModelId,
     type OperationMode,
     type PngCompression,
     type RefinementSettings,
@@ -35,6 +39,7 @@
   let {
     item,
     mode,
+    activeModel = 'hybrid',
     refinement,
     framing,
     exportCfg,
@@ -44,6 +49,7 @@
     onrefinechange,
     onframingchange,
     onexportchange,
+    onselectmodel,
     onenterrefine,
     onprocess,
     onsave,
@@ -54,6 +60,7 @@
   }: {
     item: LoadedImageSummary | null;
     mode: OperationMode;
+    activeModel?: ModelId;
     refinement: RefinementSettings;
     framing: FramingSettings;
     exportCfg: ExportSettings;
@@ -63,6 +70,7 @@
     onrefinechange: (next: RefinementSettings) => void;
     onframingchange: (next: FramingSettings) => void;
     onexportchange: (next: ExportSettings) => void;
+    onselectmodel?: (modelId: ModelId) => void;
     onenterrefine: () => void;
     onprocess: () => void;
     onsave: () => void;
@@ -86,6 +94,32 @@
     Boolean(item) && !busy && (mode === 'metadataOnly' || Boolean(item?.hasCutout))
   );
   const manualEdits = $derived(item?.undoState?.undoCount ?? 0);
+  const presetEntries = Object.entries(EDGE_PRESETS) as [
+    EdgePresetId,
+    (typeof EDGE_PRESETS)[EdgePresetId],
+  ][];
+  const activePreset = $derived.by<EdgePresetId | null>(() => {
+    for (const [id, spec] of presetEntries) {
+      const p = spec.patch;
+      if (
+        Math.abs((p.edgeReconstruct ?? 0) - refinement.edgeReconstruct) < 0.02 &&
+        Math.abs((p.detailPreserve ?? 0) - refinement.detailPreserve) < 0.02 &&
+        Math.abs((p.antiJag ?? 0) - refinement.antiJag) < 0.02 &&
+        (p.cutoutStrength ?? 0) === refinement.cutoutStrength &&
+        Math.abs((p.cleanHaze ?? 0) - refinement.cleanHaze) < 0.005
+      ) {
+        return id;
+      }
+    }
+    return null;
+  });
+  const modelShortLabel = $derived(
+    activeModel === 'hybrid'
+      ? 'Hybrid Fuse'
+      : activeModel === 'ben3-fp32'
+        ? 'BEN3 FP32'
+        : 'ToonOut'
+  );
 
   function setRef<K extends keyof RefinementSettings>(key: K, value: RefinementSettings[K]) {
     onrefinechange({ ...refinement, [key]: value });
@@ -238,8 +272,51 @@
           </div>
         </section>
       {:else}
-        <!-- Dedicated Refine Studio Entry Card -->
+        <!-- Quick Model & Quality Bar -->
         <section class="inspector-section">
+          <div class="section-title">
+            <span><Scissors size={14} /> AI Model &amp; Quality</span>
+          </div>
+          <div class="quick-model-bar">
+            <div class="q-row">
+              <select
+                aria-label="Active AI model"
+                value={activeModel}
+                disabled={busy}
+                onchange={(e) => onselectmodel?.(e.currentTarget.value as ModelId)}
+                use:tooltip={'Switch AI matting model. Hybrid Fuse (BEN3 + ToonOut) is the recommended default.'}
+              >
+                <option value="hybrid">Hybrid Fuse</option>
+                <option value="ben3-fp32">BEN3 FP32</option>
+                <option value="toonout">ToonOut</option>
+              </select>
+              <select
+                aria-label="Inference tiling quality"
+                value={refinement.inferenceQuality}
+                disabled={busy}
+                onchange={(e) =>
+                  setRef('inferenceQuality', e.currentTarget.value as InferenceQuality)}
+                use:tooltip={'HD Auto-Tile combines a full-image pass with 1:1 overlapping tiles to keep hair strands sharp on tall/HD images.'}
+              >
+                <option value="hd-auto-tile">HD Auto-Tile</option>
+                <option value="standard">Standard 1024</option>
+                <option value="ultra-tile">Ultra Tile</option>
+              </select>
+            </div>
+            <label
+              class="check-row"
+              style="margin: 2px 0 0; font-size: 11px;"
+              use:tooltip={'2x Flip Ensemble: averages normal + horizontally flipped pass for cleaner asymmetric hair tips.'}
+            >
+              <input
+                type="checkbox"
+                checked={refinement.flipEnsemble}
+                onchange={(e) => setRef('flipEnsemble', e.currentTarget.checked)}
+              />
+              <span>2x Flip Ensemble (TTA)</span>
+            </label>
+          </div>
+
           <button
             class="refine-entry-card"
             disabled={!item?.hasCutout || busy}
@@ -267,7 +344,7 @@
         <!-- Auto Cleanup & Edge Quality -->
         <section class="inspector-section">
           <div class="section-title">
-            <span><Sparkles size={14} /> Auto Cleanup &amp; Edge Quality</span>
+            <span><Sparkles size={14} /> Edge Presets &amp; Reconstruction</span>
             <button
               type="button"
               class="text-button"
@@ -275,12 +352,80 @@
                 onrefinechange({
                   ...defaultRefinement(),
                   aspectMode: refinement.aspectMode,
+                  inferenceQuality: refinement.inferenceQuality,
+                  flipEnsemble: refinement.flipEnsemble,
                 })}
-              use:tooltip={'Reset all Auto Cleanup, Halo Killer, and Fine Edge sliders to recommended anime defaults.'}
+              use:tooltip={'Reset all Stage-2 Reconstruction, Bipolar Strength, Halo Killer, and Fine Edge sliders to Anime Render defaults.'}
             >
               Reset
             </button>
           </div>
+
+          <div class="preset-row" role="group" aria-label="Anime edge presets">
+            {#each presetEntries as [id, spec]}
+              <button
+                type="button"
+                class="preset-pill"
+                class:active={activePreset === id}
+                onclick={() => onrefinechange({ ...refinement, ...spec.patch })}
+                use:tooltip={spec.hint}
+              >
+                {spec.label}
+              </button>
+            {/each}
+          </div>
+
+          <SliderControl
+            label="Cutout strength"
+            value={refinement.cutoutStrength}
+            defaultValue={refDefaults.cutoutStrength}
+            min={-100}
+            max={100}
+            step={5}
+            display={refinement.cutoutStrength > 0 ? `+${refinement.cutoutStrength}` : refinement.cutoutStrength === 0 ? '0 (Neutral)' : `${refinement.cutoutStrength}`}
+            defaultDisplay="0 (Neutral)"
+            hint="Bipolar mask curve: negative recovers delicate translucent strands; positive trims stubborn fringes."
+            onchange={(v) => setRef('cutoutStrength', v)}
+          />
+
+          <SliderControl
+            label="Edge reconstruction"
+            value={refinement.edgeReconstruct}
+            defaultValue={refDefaults.edgeReconstruct}
+            min={0}
+            max={1}
+            step={0.05}
+            display={refinement.edgeReconstruct <= 0.01 ? 'Off' : `${Math.round(refinement.edgeReconstruct * 100)}%`}
+            defaultDisplay={`${Math.round(refDefaults.edgeReconstruct * 100)}%`}
+            hint="Stage-2 full-resolution linear dual-scale guided edge reconstruction (cures BEN3 jagged/harsh borders)."
+            onchange={(v) => setRef('edgeReconstruct', v)}
+          />
+
+          <SliderControl
+            label="Hair & detail protect"
+            value={refinement.detailPreserve}
+            defaultValue={refDefaults.detailPreserve}
+            min={0}
+            max={1}
+            step={0.05}
+            display={`${Math.round(refinement.detailPreserve * 100)}%`}
+            defaultDisplay={`${Math.round(refDefaults.detailPreserve * 100)}%`}
+            hint="Shields 1-4px fine anime hair wisps, eyelashes, and ribbons from contour smoothing."
+            onchange={(v) => setRef('detailPreserve', v)}
+          />
+
+          <SliderControl
+            label="Anti-jag smoothing"
+            value={refinement.antiJag}
+            defaultValue={refDefaults.antiJag}
+            min={0}
+            max={1}
+            step={0.05}
+            display={refinement.antiJag <= 0.01 ? 'Off' : `${Math.round(refinement.antiJag * 100)}%`}
+            defaultDisplay={`${Math.round(refDefaults.antiJag * 100)}%`}
+            hint="SDF contour fairing & sub-pixel AA that turns staircase matte cliffs into silky vectors."
+            onchange={(v) => setRef('antiJag', v)}
+          />
 
           <label class="check-row" use:tooltip={'Forte 2021 Blur-Fusion + Halo Killer v2 removes background color bleed on hair & rims while keeping deep opaque subject pixels bit-exact.'}>
             <input
@@ -589,11 +734,11 @@
           disabled={!canProcess}
           onclick={onprocess}
           use:tooltip={!engineReady
-            ? 'Install the local ToonOut engine in Settings → Engine first.'
-            : 'Run ToonOut background removal locally on GPU/CPU · Ctrl+Enter'}
+            ? `Install ${modelShortLabel} in Settings → Engine first.`
+            : `Run ${modelShortLabel} background removal locally on GPU/CPU · Ctrl+Enter`}
         >
           <Scissors size={15} />
-          {item?.hasCutout ? 'Re-run ToonOut' : 'Remove Background'}
+          {item?.hasCutout ? `Re-run ${modelShortLabel}` : 'Remove Background'}
         </button>
         <div class="row">
           <button

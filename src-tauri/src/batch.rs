@@ -6,7 +6,8 @@ use crate::{
         cleanup::detect_bg_swatches,
         decode_image_bytes,
         encode::{encode_cutout, encode_png_mask, resolve_output_path},
-        refine::{prepare_model_input, render_cutout, restore_raw_mask},
+        refine::{make_thumbnail_rgb, render_cutout},
+        tiling::predict_mask_adaptive,
     },
     metadata::strip_metadata_lossless,
     sessions::SaveSessionInput,
@@ -24,7 +25,12 @@ use tauri::{AppHandle, Emitter};
 pub fn is_supported_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -137,7 +143,7 @@ pub fn run_batch(
         });
     }
 
-    // Warm the ToonOut model once up front if AI removal is needed
+    // Warm the active AI model once up front if AI removal is needed
     if settings.mode != OperationMode::MetadataOnly {
         state.engine.ensure_loaded(settings.device)?;
     }
@@ -217,6 +223,9 @@ pub fn run_batch(
                         item.status = "done".into();
                         item.output_path = Some(out_path.clone());
                         item.inference_ms = inf_ms;
+                        if inf_ms.is_some() {
+                            item.model_used = Some(settings.active_model.short_name().to_owned());
+                        }
                         item.session_id = Some(session_id);
                         item.has_cutout = settings.mode != OperationMode::MetadataOnly;
                         item.revision += 1;
@@ -361,6 +370,7 @@ fn process_one_batch_item(
                 manual_edit_count: 0,
                 metadata_stripped: true,
                 inference_ms: None,
+                model_id: None,
                 bg_swatches: Vec::new(),
                 refinement: settings.refinement.clone(),
                 framing: settings.framing.clone(),
@@ -388,15 +398,29 @@ fn process_one_batch_item(
     };
 
     let decoded = decode_image_bytes(&source_bytes)?;
-    let (input_1024, letterbox) =
-        prepare_model_input(&decoded.rgb, decoded.width, decoded.height, refine_cfg.aspect_mode)?;
-    let (mask_1024, inf_ms, _) = state
-        .engine
-        .predict_mask(&input_1024, 1024, 1024, settings.device)?;
-    let base_mask = restore_raw_mask(&mask_1024, letterbox, decoded.width, decoded.height)?;
+    // Re-cache thumbnail with EXIF orientation applied cleanly
+    if let Ok((trgb, tw, th)) = make_thumbnail_rgb(&decoded.rgb, decoded.width, decoded.height, 280) {
+        if let Ok(png) = crate::imaging::encode::encode_png_rgb(&trgb, tw, th) {
+            if let Ok(mut cache) = state.thumbs.lock() {
+                cache.insert(id.to_owned(), png);
+            }
+        }
+    }
+    let (base_mask, inf_ms, _) = predict_mask_adaptive(
+        &state.engine,
+        settings.active_model,
+        &decoded.rgb,
+        decoded.width,
+        decoded.height,
+        settings.device,
+        refine_cfg.inference_quality,
+        refine_cfg.aspect_mode,
+        refine_cfg.flip_ensemble,
+    )?;
 
     let rendered = render_cutout(
         &decoded.rgb,
+        decoded.source_alpha.as_deref(),
         &base_mask,
         None,
         decoded.width,
@@ -461,6 +485,7 @@ fn process_one_batch_item(
         manual_edit_count: 0,
         metadata_stripped: export_cfg.strip_metadata,
         inference_ms: Some(inf_ms),
+        model_id: Some(settings.active_model.short_name().to_owned()),
         bg_swatches,
         refinement: refine_cfg,
         framing: framing_cfg,

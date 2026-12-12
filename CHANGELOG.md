@@ -2,6 +2,26 @@
 
 All notable changes to **AlphaForge** are documented in this file.
 
+## v2.0.0 — BEN3 Engine, Stage-2 Edge Reconstructor & AlphaCut Features
+
+### Default Hybrid Fuse Engine & Multi-Model Architecture
+- **Hybrid Fuse (BEN3 Selected-Head FP32 + ToonOut) as Default:** Topology-gated dual-model consensus combining **BEN3 Selected-Head (`FP32`, 412 MiB)** via Microsoft ONNX Runtime DirectML (`1.24.4`, `ort 2.0.0-rc.15`, `Level1` graph opt, DXGI discrete GPU targeting, DirectML→CPU fallback) with **ToonOut (`BiRefNet-ToonOut-F16.gguf`, 420 MiB)** via `vision.cpp` — zero Python.
+- **Selectable Model Library:** Switch cleanly in `Settings → Engine`, `Settings → AI`, or the Inspector quick bar between **Hybrid Fuse (Recommended)**, **BEN3 Selected-Head FP32**, and classic **ToonOut BiRefNet F16**. v1.0 installs automatically detect existing ToonOut weights without breaking upgrades.
+- **Global-Anchored HD Auto-Tile & Ultra Tile (`tiling.rs`):** Eliminates 1024px stretch blur on portrait anime renders by fusing a full-frame global pass with 1:1 overlapping square tiles using a precomputed 1D Hann window table inside eroded boundary bands.
+- **2× Flip Ensemble (Horizontal TTA) & Lazy Previews:** Averages original and horizontally mirrored predictions when enabled, and lazily encodes secondary preview PNGs (`mask`, `edgeAudit`, `original_cropped`) only on demand to keep slider ticks and baseline RAM fast and lightweight.
+
+### Stage-2 Pure-Rust Edge Reconstructor & Anime Render Controls
+- **Cures Open BEN3 Edge Artifacts:** Linear-Light Dual-Scale Guided upsampling + Thin-Strand-Protected Chamfer SDF Contour Anti-Jag + Gradient-Driven Sub-Pixel AA + Ghost-Haze Gate slashes harsh `Δα > 180` cliffs by 100% (`755 -> 0`), jagged contour steps by 84.1% (`2,353 -> 375`), and outer ghost haze by 94.5% (`10,215 -> 565`) on real anime test renders while keeping the deep subject interior 100% bit-exact.
+- **4 One-Click Anime Edge Presets:** **Anime Render** *(Default)*, **Fine Hair**, **Crisp Cel**, and **Raw Model**.
+- **Bipolar Cutout Strength (`-100..+100`):** Smoothly recover translucent hair/mist below zero or trim stubborn fringes above zero.
+- **Edge Audit Heatmap (`X`):** Toggle instant live inspection (**Cyan** = Haze `1..31`, **Green** = Smooth AA, **Red** = Harsh/Jagged).
+
+### AlphaCut-Maxxing Pipeline & Studio Upgrades
+- **EXIF Orientation, Source Alpha Preservation & BMP/TIFF:** Auto-rotates camera EXIF orientation, preserves existing source transparency (alpha channel) on PNG/WebP/TIFF inputs instead of overwriting to black, supports `.bmp` / `.tif` / `.tiff` imports, and enforces a `16384×16384` / `50 MP` memory guard.
+- **1-Click Connected Subject Picker (`Object [O]`):** Click any disconnected subject to Keep Only, Remove (Erase), or `Shift+Click` to add back from the base AI matte with a 10px soft feather halo intact; plus model-aware **AI Re-Cut**.
+- **Custom Inspection Backdrops:** Added **Chroma Green (`#00b140`)** and pickable **Custom Color** swatches alongside Dark/Light checkerboard, Black, White, Mask Gray, Ruby, and Edge Audit.
+- **Crash-Safe Storage:** Settings and session metadata use durable `sync_all()` atomic writes, and MIT + DINOv3 license sidecars are bundled alongside BEN3 weights.
+
 ## v1.0.0 — Initial Public Release
 
 ### Background Removal & Lossless Matting

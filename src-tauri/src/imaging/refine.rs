@@ -5,6 +5,7 @@
 use super::{
     cleanup::remove_small_islands_f32,
     defringe::composite_lossless_with_defringe,
+    edge_reconstruct::reconstruct_edges_f32,
     guided_filter::{box_blur_f32, fast_guided_filter_edge_band},
     oklab::{compute_dual_space_ink_protect, linear_to_srgb_u8, srgb_u8_to_linear},
     parse_hex_rgb, AspectMode, BackgroundKind, FramingSettings, MarginUnit, RefinementSettings,
@@ -301,6 +302,34 @@ fn smart_color_choke_f32(
     });
 }
 
+/// Bipolar Cutout Strength curve (`-100..=100`, ported from AlphaCut-maxxing):
+/// - `s == 0`: identity
+/// - `s > 0`: raises low-end cutoff & gamma to crisply trim stubborn fringes
+/// - `s < 0`: lowers ceiling & gamma < 1 to recover fine hair wisps & translucent details.
+pub fn adjust_cutout_strength_f32(alpha: &mut [f32], strength: i8) {
+    let s = strength.clamp(-100, 100);
+    if s == 0 {
+        return;
+    }
+    if s > 0 {
+        let t = f32::from(s) / 100.0;
+        let low = 0.55 * t;
+        let inv = 1.0 / (1.0 - low).max(1e-4);
+        let gamma = 1.0 + 1.5 * t;
+        alpha.par_iter_mut().for_each(|v| {
+            *v = ((*v - low) * inv).clamp(0.0, 1.0).powf(gamma);
+        });
+    } else {
+        let t = f32::from(-s) / 100.0;
+        let high = 1.0 - 0.55 * t;
+        let inv = 1.0 / high.max(1e-4);
+        let gamma = 1.0 / (1.0 + 1.5 * t);
+        alpha.par_iter_mut().for_each(|v| {
+            *v = (*v * inv).clamp(0.0, 1.0).powf(gamma);
+        });
+    }
+}
+
 /// Computes the pre-delta refined alpha (`0.0..=1.0`) from `(rgb, base_alpha, settings)`.
 /// Shared by all Refine Studio edge brushes for exact base-referenced delta solving
 /// (`delta[i] = round((a_final - a_base[i]) * 127)`), avoiding saturation dead zones.
@@ -316,8 +345,18 @@ pub fn refine_base_alpha_f32(
     let n = w * h;
     let mut a: Vec<f32> = base_alpha.iter().map(|&v| v as f32 * (1.0 / 255.0)).collect();
 
-    // 1. Optional Edge-Band Color Fast Guided Filter
-    if settings.guided_upsample && w >= 12 && h >= 12 {
+    // 1. Stage-2 Pure-Rust Edge Reconstructor (Full-res Linear Dual-Scale Guided + SDF Anti-Jag + AA)
+    if (settings.edge_reconstruct > 0.001 || settings.anti_jag > 0.001) && w >= 12 && h >= 12 {
+        a = reconstruct_edges_f32(
+            rgb,
+            &a,
+            w,
+            h,
+            settings.edge_reconstruct,
+            settings.detail_preserve,
+            settings.anti_jag,
+        );
+    } else if settings.guided_upsample && w >= 12 && h >= 12 {
         let r = if width.max(height) > MODEL_RES {
             ((width.max(height) as f32 / 1024.0) * 6.0).round().clamp(4.0, 16.0) as usize
         } else {
@@ -325,6 +364,9 @@ pub fn refine_base_alpha_f32(
         };
         a = fast_guided_filter_edge_band(rgb, &a, w, h, r, 1e-4);
     }
+
+    // 1b. Bipolar Cutout Strength (-100..+100)
+    adjust_cutout_strength_f32(&mut a, settings.cutout_strength);
 
     // 2. Clean Haze (Alpha noise floor & ceiling remap)
     let haze = settings.clean_haze.clamp(0.0, 0.25);
@@ -440,8 +482,10 @@ pub struct RenderedCutout {
 }
 
 /// Full non-destructive render from cached `(original_rgb, base_mask)` + touch-ups + settings.
+#[allow(clippy::too_many_arguments)]
 pub fn render_cutout(
     original_rgb: &[u8],
+    source_alpha: Option<&[u8]>,
     base_mask: &[u8],
     brush_delta: Option<&[i8]>,
     width: u32,
@@ -452,7 +496,18 @@ pub fn render_cutout(
     let w = width as usize;
     let h = height as usize;
 
-    let refined_alpha = refine_alpha_mask(original_rgb, base_mask, brush_delta, width, height, refine);
+    let mut refined_alpha =
+        refine_alpha_mask(original_rgb, base_mask, brush_delta, width, height, refine);
+    if let Some(sa) = source_alpha {
+        if sa.len() == refined_alpha.len() {
+            refined_alpha
+                .par_iter_mut()
+                .zip(sa.par_iter())
+                .for_each(|(a, &s)| {
+                    *a = ((*a as u16 * s as u16 + 127) / 255) as u8;
+                });
+        }
+    }
     let strength = if refine.defringe_enabled {
         refine.defringe_strength
     } else {
@@ -637,6 +692,58 @@ pub fn find_alpha_bounds(
     }
 }
 
+/// Renders an Edge Audit heatmap overlay revealing edge quality at pixel resolution:
+/// - Solid subject core (`a == 255`): dimmed original RGB for orientation
+/// - Faint ghost haze (`1..=24`): Bright Cyan
+/// - Harsh cliffs (`Δα > 180`) or high-curvature jagged spikes (`|lap| > 140`): Neon Magenta/Red
+/// - Smooth anti-aliased edge (`25..=254`): Emerald Green.
+pub fn render_edge_audit_rgba(rgb: &[u8], alpha: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let n = w * h;
+    let mut out = vec![0u8; n * 4];
+    if n == 0 || rgb.len() < n * 3 || alpha.len() < n {
+        return out;
+    }
+    out.par_chunks_mut(4 * w).enumerate().for_each(|(y, row_out)| {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let a = alpha[i];
+            let px = &mut row_out[x * 4..x * 4 + 4];
+            if a == 0 {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            if a <= 24 {
+                px.copy_from_slice(&[0, 232, 255, 235]);
+                continue;
+            }
+            let al = if x > 0 { alpha[i - 1] as i32 } else { a as i32 };
+            let ar = if x + 1 < w { alpha[i + 1] as i32 } else { a as i32 };
+            let au = if y > 0 { alpha[i - w] as i32 } else { a as i32 };
+            let ad = if y + 1 < h { alpha[i + w] as i32 } else { a as i32 };
+            let ac = a as i32;
+            let max_step = (ac - al)
+                .abs()
+                .max((ac - ar).abs())
+                .max((ac - au).abs())
+                .max((ac - ad).abs());
+            let lap = (4 * ac - al - ar - au - ad).abs();
+            if max_step > 180 || ((16..=240).contains(&ac) && lap > 140) {
+                px.copy_from_slice(&[255, 42, 130, 255]);
+            } else if a < 255 {
+                px.copy_from_slice(&[34, 211, 132, 245]);
+            } else {
+                // Dimmed core
+                px[0] = (rgb[i * 3] as u16 * 45 / 100) as u8;
+                px[1] = (rgb[i * 3 + 1] as u16 * 45 / 100) as u8;
+                px[2] = (rgb[i * 3 + 2] as u16 * 45 / 100) as u8;
+                px[3] = 255;
+            }
+        }
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +768,7 @@ mod tests {
         };
         let out = render_cutout(
             &rgb,
+            None,
             &mask,
             None,
             w as u32,
@@ -668,6 +776,8 @@ mod tests {
             &RefinementSettings {
                 defringe_enabled: false,
                 guided_upsample: false,
+                edge_reconstruct: 0.0,
+                anti_jag: 0.0,
                 ..Default::default()
             },
             &framing,
@@ -684,5 +794,16 @@ mod tests {
                 pad: 2,
             })
         );
+    }
+
+    #[test]
+    fn bipolar_cutout_strength_recovers_hair_below_zero_and_trims_above_zero() {
+        let mut soft = vec![0.35f32];
+        adjust_cutout_strength_f32(&mut soft, -50);
+        assert!(soft[0] > 0.55);
+
+        let mut crisp = vec![0.15f32];
+        adjust_cutout_strength_f32(&mut crisp, 60);
+        assert_eq!(crisp[0], 0.0);
     }
 }

@@ -1,7 +1,7 @@
 //! Dynamic FFI binding to Acly/vision.cpp (`visioncpp.dll`) for BiRefNet-ToonOut GGUF inference.
 //! Zero compile-time C++ dependency; loads prebuilt `visioncpp.dll` + `ggml-*.dll` at runtime.
 
-use super::{ActiveDeviceInfo, DevicePreference, InferenceBackend};
+use super::{ActiveDeviceInfo, DevicePreference, InferenceBackend, ModelId};
 use libloading::{Library, Symbol};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -155,13 +155,13 @@ impl VisionCppBackend {
 
             let requested = match preference {
                 DevicePreference::Auto => VISP_BACKEND_AUTO,
-                DevicePreference::Vulkan => VISP_BACKEND_VULKAN,
+                DevicePreference::Gpu => VISP_BACKEND_VULKAN,
                 DevicePreference::Cpu => VISP_BACKEND_CPU,
             };
 
             let mut device: *mut c_void = std::ptr::null_mut();
             let mut ok = device_init(requested, &mut device);
-            if ok == 0 && preference == DevicePreference::Vulkan {
+            if ok == 0 && preference == DevicePreference::Gpu {
                 // Graceful fallback to CPU if Vulkan initialization fails
                 ok = device_init(VISP_BACKEND_CPU, &mut device);
             }
@@ -208,12 +208,12 @@ impl VisionCppBackend {
 }
 
 impl InferenceBackend for VisionCppBackend {
-    fn predict_birefnet_mask(
+    fn predict_mask_f32(
         &mut self,
         rgb: &[u8],
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<f32>, String> {
         if self.model.is_null() || self.device.is_null() {
             return Err("ToonOut model is not loaded.".into());
         }
@@ -283,7 +283,7 @@ impl InferenceBackend for VisionCppBackend {
                     result[y * out_w..(y + 1) * out_w].copy_from_slice(row);
                 }
                 image_destroy(out_owner);
-                Ok(result)
+                Ok(result.into_iter().map(|v| v as f32 * (1.0 / 255.0)).collect())
             } else {
                 let fmt = out_view.format;
                 image_destroy(out_owner);
@@ -292,8 +292,20 @@ impl InferenceBackend for VisionCppBackend {
         }
     }
 
+    fn input_size(&self) -> u32 {
+        1024
+    }
+
+    fn model_id(&self) -> ModelId {
+        ModelId::ToonOut
+    }
+
     fn device_info(&self) -> ActiveDeviceInfo {
         self.info.clone()
+    }
+
+    fn fallback_reason(&self) -> Option<&str> {
+        None
     }
 
     fn unload(&mut self) {

@@ -5,8 +5,11 @@ export const BACKDROP_CYCLE: BackdropMode[] = [
   'checkerLight',
   'black',
   'white',
+  'green',
+  'custom',
   'maskGray',
   'maskRuby',
+  'edgeAudit',
 ];
 
 export function nextBackdrop(current: BackdropMode): BackdropMode {

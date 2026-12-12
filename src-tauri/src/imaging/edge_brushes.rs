@@ -242,7 +242,7 @@ fn rasterize_stroke_roi(
 }
 
 #[inline]
-fn sobel_grad_f32(a: &[f32], w: usize, h: usize) -> Vec<f32> {
+pub(crate) fn sobel_grad_f32(a: &[f32], w: usize, h: usize) -> Vec<f32> {
     let mut g = vec![0.0f32; w * h];
     if w < 3 || h < 3 {
         return g;

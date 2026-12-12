@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+const BEN3_MIT_LICENSE: &str = include_str!("../licenses/BEN3-MIT.txt");
+const DINOV3_LICENSE: &str = include_str!("../licenses/DINOv3.md");
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentSpec {
@@ -28,14 +31,50 @@ pub struct ComponentSpec {
     pub url: &'static str,
     pub homepage: &'static str,
     pub license: &'static str,
-    pub kind: &'static str, // "runtime-zip" | "model-gguf"
+    pub kind: &'static str, // "runtime-zip" | "model-onnx" | "model-gguf"
+    pub runtime_id: &'static str,
+    pub model_id: Option<&'static str>,
+    pub recommended: bool,
+    pub precision: &'static str,
 }
 
 pub const COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec {
+        id: "onnxruntime-dml",
+        name: "ONNX Runtime (DirectML GPU + CPU)",
+        description: "Microsoft MIT ~12.5 MB native inference runtime using Windows DirectML (NVIDIA/AMD/Intel GPU) + multi-core CPU.",
+        filename: "microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+        size: 12_458_649,
+        sha256: "57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681",
+        url: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
+        homepage: "https://github.com/microsoft/onnxruntime",
+        license: "MIT",
+        kind: "runtime-zip",
+        runtime_id: "onnxruntime-dml",
+        model_id: None,
+        recommended: true,
+        precision: "Runtime",
+    },
+    ComponentSpec {
+        id: "ben3-fp32",
+        name: "BEN3 Selected-Head (FP32)",
+        description: "PramaLLC/BEN3 DINOv3 model with selected-head ArgMax+Gather optimization (412 MiB · max precision for Hybrid Fuse & standalone mode).",
+        filename: "BEN3-Selected-FP32.onnx",
+        size: 431_653_403,
+        sha256: "015cdaa68d4c49b190b8fa8746a10f49229f5ea4b2e6eea539b42bd79d9ee9f6",
+        url: "https://huggingface.co/StudioYebisu-ship-it/AlphaCut-maxxing-ONNX/resolve/4b95dcdb51caeb3fe01eab35a1a69029bf9a0ccc/ben3-1024.onnx",
+        homepage: "https://huggingface.co/PramaLLC/BEN3",
+        license: "MIT / DINOv3",
+        kind: "model-onnx",
+        runtime_id: "onnxruntime-dml",
+        model_id: Some("ben3-fp32"),
+        recommended: true,
+        precision: "FP32",
+    },
+    ComponentSpec {
         id: "visioncpp",
         name: "vision.cpp Runtime (Vulkan + CPU)",
-        description: "Lightweight ~15 MB native inference library with Vulkan GPU (NVIDIA/AMD/Intel) and CPU support.",
+        description: "Lightweight ~15 MB Vulkan + CPU native runtime for ToonOut and Hybrid Fusion.",
         filename: "visioncpp-windows-x64-0.3.0.zip",
         size: 15_470_513,
         sha256: "2d2d424da8b835f15e86bbda69892eaa5d4eb362b104e7e9cf108f83b1b52e26",
@@ -43,11 +82,15 @@ pub const COMPONENTS: &[ComponentSpec] = &[
         homepage: "https://github.com/Acly/vision.cpp",
         license: "MIT",
         kind: "runtime-zip",
+        runtime_id: "visioncpp",
+        model_id: None,
+        recommended: true,
+        precision: "Runtime",
     },
     ComponentSpec {
         id: "toonout",
-        name: "ToonOut (BiRefNet Anime Matting F16)",
-        description: "Fine-tuned BiRefNet Swin-L weights specialized for anime hair, lineart, and transparency (420 MiB).",
+        name: "ToonOut (BiRefNet Anime F16)",
+        description: "BiRefNet Swin-L weights specialized for crisp 2D anime lineart & Hybrid Fusion (420 MiB).",
         filename: "BiRefNet-ToonOut-F16.gguf",
         size: 440_372_864,
         sha256: "0ee521ea2a66d84f5f2b0196acaace8d2c3081bec49d725efe774f3465687689",
@@ -55,6 +98,10 @@ pub const COMPONENTS: &[ComponentSpec] = &[
         homepage: "https://huggingface.co/Acly/BiRefNet-toonout-GGUF",
         license: "MIT",
         kind: "model-gguf",
+        runtime_id: "visioncpp",
+        model_id: Some("toonout"),
+        recommended: true,
+        precision: "F16",
     },
 ];
 
@@ -98,7 +145,7 @@ pub fn client(allow_http_for_tests: bool) -> Result<Client, String> {
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("AlphaForge/1.0 component-download")
+        .user_agent("AlphaForge/2.0 component-download")
         .build()
         .map_err(|e| e.to_string())
 }
@@ -284,6 +331,84 @@ pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, St
     Ok(extracted)
 }
 
+/// Safely extracts only Windows x64 native DLLs and `LICENSE` from the NuGet `.nupkg`
+/// directly into `dest`, rejecting any path traversal ("zip slip").
+pub fn extract_onnxruntime_nupkg_safe(nupkg_path: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
+    let file = File::open(nupkg_path).map_err(|e| format!("Cannot open package: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid NuGet archive: {e}"))?;
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut extracted = Vec::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("Package read failed: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name().replace('\\', "/");
+        let rel = Path::new(&raw_name);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+        {
+            return Err(format!("Rejected unsafe package entry: {raw_name}"));
+        }
+        let target_name = if raw_name.eq_ignore_ascii_case("LICENSE")
+            || raw_name.eq_ignore_ascii_case("LICENSE.txt")
+        {
+            Some("LICENSE.txt")
+        } else {
+            raw_name
+                .strip_prefix("runtimes/win-x64/native/")
+                .filter(|&file_part| {
+                    file_part.to_ascii_lowercase().ends_with(".dll") && !file_part.contains('/')
+                })
+        };
+        if let Some(name) = target_name {
+            let target = dest.join(name);
+            let mut out = File::create(&target).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            extracted.push(target);
+        }
+    }
+    Ok(extracted)
+}
+
+/// Stages BEN3 MIT & Meta DINOv3 license notices beside downloaded/imported BEN3 ONNX weights.
+pub fn ensure_ben3_license_sidecars(models_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(models_dir).map_err(|e| e.to_string())?;
+    for (name, body) in [
+        ("BEN3-MIT.txt", BEN3_MIT_LICENSE),
+        ("DINOv3.md", DINOV3_LICENSE),
+    ] {
+        let path = models_dir.join(name);
+        if !path.is_file() {
+            fs::write(&path, body.as_bytes()).map_err(|e| format!("Failed writing {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Locate `onnxruntime.dll` inside `ort_runtime_dir`.
+pub fn find_onnxruntime_dll(runtime_dir: &Path) -> Option<PathBuf> {
+    let direct = runtime_dir.join("onnxruntime.dll");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let nested = runtime_dir
+        .join("runtimes")
+        .join("win-x64")
+        .join("native")
+        .join("onnxruntime.dll");
+    if nested.is_file() {
+        return Some(nested);
+    }
+    None
+}
+
 /// Locate `visioncpp.dll` inside `runtime_dir` (handles nested `bin/` folders inside release ZIPs).
 pub fn find_visioncpp_dll(runtime_dir: &Path) -> Option<PathBuf> {
     let direct = runtime_dir.join("visioncpp.dll");
@@ -354,5 +479,33 @@ mod tests {
             digest,
             format!("{:x}", Sha256::digest(b"AlphaForge"))
         );
+    }
+
+    #[test]
+    fn nupkg_extraction_stages_win_x64_dlls_only() {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("ort.nupkg");
+        {
+            let f = File::create(&pkg).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("runtimes/win-x64/native/onnxruntime.dll", opts)
+                .unwrap();
+            zw.write_all(b"dll1").unwrap();
+            zw.start_file("runtimes/win-x64/native/onnxruntime_providers_shared.dll", opts)
+                .unwrap();
+            zw.write_all(b"dll2").unwrap();
+            zw.start_file("runtimes/win-x64/native/onnxruntime.lib", opts)
+                .unwrap();
+            zw.write_all(b"skip").unwrap();
+            zw.start_file("LICENSE", opts).unwrap();
+            zw.write_all(b"MIT").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = dir.path().join("ort");
+        let extracted = extract_onnxruntime_nupkg_safe(&pkg, &dest).unwrap();
+        assert_eq!(extracted.len(), 3);
+        assert!(find_onnxruntime_dll(&dest).is_some());
+        assert!(!dest.join("onnxruntime.lib").exists());
     }
 }

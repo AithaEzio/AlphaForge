@@ -46,6 +46,8 @@ pub struct SessionSummary {
     pub manual_edit_count: usize,
     pub metadata_stripped: bool,
     pub inference_ms: Option<u64>,
+    #[serde(default)]
+    pub model_id: Option<String>,
     pub has_thumb: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
@@ -87,6 +89,7 @@ pub struct SaveSessionInput<'a> {
     pub manual_edit_count: usize,
     pub metadata_stripped: bool,
     pub inference_ms: Option<u64>,
+    pub model_id: Option<String>,
     pub bg_swatches: Vec<String>,
     pub refinement: RefinementSettings,
     pub framing: FramingSettings,
@@ -140,6 +143,7 @@ impl SessionStore {
                             manual_edit_count: 0,
                             metadata_stripped: h.metadata_stripped,
                             inference_ms: None,
+                            model_id: None,
                             has_thumb: false,
                             created_ms: h.timestamp_ms,
                             updated_ms: h.timestamp_ms,
@@ -262,6 +266,9 @@ impl SessionStore {
             inference_ms: input
                 .inference_ms
                 .or_else(|| existing.as_ref().and_then(|e| e.inference_ms)),
+            model_id: input
+                .model_id
+                .or_else(|| existing.as_ref().and_then(|e| e.model_id.clone())),
             has_thumb,
             created_ms: existing.as_ref().map(|e| e.created_ms).unwrap_or(now),
             updated_ms: now,
@@ -442,9 +449,15 @@ fn now_ms() -> u64 {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::io::Write;
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let mut f = fs::File::create(&tmp)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    f.write_all(&bytes)
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Could not flush {}: {e}", path.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
     Ok(())
 }
@@ -508,6 +521,7 @@ mod tests {
                 manual_edit_count: 2,
                 metadata_stripped: true,
                 inference_ms: Some(184),
+                model_id: Some("BEN3 FP32".into()),
                 bg_swatches: vec!["#0f243b".into()],
                 refinement: custom_ref.clone(),
                 framing: FramingSettings::default(),

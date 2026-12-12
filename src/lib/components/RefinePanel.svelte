@@ -17,6 +17,7 @@
     ChevronRight,
     Lasso,
     Square,
+    MousePointer,
     UserCheck,
     Droplet,
     Droplets,
@@ -268,7 +269,7 @@
             class="seg-btn"
             disabled={busy || undo.undoCount === 0}
             onclick={onclear}
-            use:tooltip={'Clear all manual edits back to the raw ToonOut matte (undoable via Ctrl+Z).'}
+            use:tooltip={'Clear all manual edits back to the raw AI matte (undoable via Ctrl+Z).'}
           >
             <RotateCcw size={12} /> Clear
           </button>
@@ -340,7 +341,7 @@
             class="tool-card"
             class:active={activeTool === 'object'}
             onclick={() => (activeTool = 'object')}
-            use:tooltip={'Object Selection: drag Box or Lasso to Keep/Erase with Smart GrabCut or ToonOut AI Re-Cut · O'}
+            use:tooltip={'Object Selection: 1-Click isolate/remove subjects, or Box/Lasso GrabCut / AI Re-Cut · O'}
           >
             <BoxSelect size={14} />
             <span>Object</span>
@@ -544,11 +545,23 @@
         {:else if activeTool === 'object'}
           <div class="tool-options">
             <p class="helper-copy" style="margin: 0 0 8px;">
-              Drag a {objectShape === 'box' ? 'rectangle box' : 'freehand lasso'} around a missed subject part or stubborn BG block.
+              {#if objectShape === 'click'}
+                Click any disconnected subject to {effectiveAction === 'erase' ? 'remove it' : 'keep only it'} (Shift+Click adds back from AI matte; 10px soft halo intact).
+              {:else}
+                Drag a {objectShape === 'box' ? 'rectangle box' : 'freehand lasso'} around a missed subject part or stubborn BG block.
+              {/if}
             </p>
             <div class="control-row">
               <span class="control-label">Selection shape</span>
-              <div class="seg-grid cols-2">
+              <div class="seg-grid cols-3">
+                <button
+                  class="seg-btn"
+                  class:active={objectShape === 'click'}
+                  onclick={() => (objectShape = 'click')}
+                  use:tooltip={'1-Click Connected Subject Picker: Keep Only, Remove (Erase), or Shift+Click Add from base AI mask.'}
+                >
+                  <MousePointer size={12} /> Click
+                </button>
                 <button
                   class="seg-btn"
                   class:active={objectShape === 'box'}
@@ -567,30 +580,32 @@
                 </button>
               </div>
             </div>
-            <div class="control-row">
-              <span class="control-label">Extraction solver</span>
-              <div class="seg-grid cols-2">
-                <button
-                  class="seg-btn"
-                  class:active={objectSolver === 'grabcut'}
-                  onclick={() => (objectSolver = 'grabcut')}
-                  use:tooltip={'Instant CPU SNIC + GMM + GrabCut (~40 ms). Great for props, BG blocks, and uniform regions.'}
-                >
-                  Smart GrabCut
-                </button>
-                <button
-                  class="seg-btn"
-                  class:active={objectSolver === 'toonout'}
-                  disabled={!engineReady}
-                  onclick={() => (objectSolver = 'toonout')}
-                  use:tooltip={engineReady
-                    ? 'Zoomed 1024×1024 ToonOut AI Re-Cut on just this region — 4×–16× detail for small hands, hair, or faces!'
-                    : 'Install the ToonOut engine in Settings → Engine to use AI Re-Cut.'}
-                >
-                  AI Re-Cut
-                </button>
+            {#if objectShape !== 'click'}
+              <div class="control-row">
+                <span class="control-label">Extraction solver</span>
+                <div class="seg-grid cols-2">
+                  <button
+                    class="seg-btn"
+                    class:active={objectSolver === 'grabcut'}
+                    onclick={() => (objectSolver = 'grabcut')}
+                    use:tooltip={'Instant CPU SNIC + GMM + GrabCut (~40 ms). Great for props, BG blocks, and uniform regions.'}
+                  >
+                    Smart GrabCut
+                  </button>
+                  <button
+                    class="seg-btn"
+                    class:active={objectSolver === 'ai'}
+                    disabled={!engineReady}
+                    onclick={() => (objectSolver = 'ai')}
+                    use:tooltip={engineReady
+                      ? 'Zoomed 1024x1024 active AI Re-Cut on just this region — 4x-16x detail for small hands, hair, or faces!'
+                      : 'Install an AI engine in Settings → Engine to use AI Re-Cut.'}
+                  >
+                    AI Re-Cut
+                  </button>
+                </div>
               </div>
-            </div>
+            {/if}
           </div>
         {:else if activeTool === 'soften'}
           <div class="tool-options">
@@ -883,6 +898,54 @@
         </div>
         {#if showQuickEdge}
           <div style="margin-top: 10px;">
+            <SliderControl
+              label="Cutout strength"
+              value={refinement.cutoutStrength}
+              defaultValue={refDefaults.cutoutStrength}
+              min={-100}
+              max={100}
+              step={5}
+              display={refinement.cutoutStrength > 0 ? `+${refinement.cutoutStrength}` : refinement.cutoutStrength === 0 ? '0 (Neutral)' : `${refinement.cutoutStrength}`}
+              defaultDisplay="0 (Neutral)"
+              hint="Bipolar mask curve: negative recovers translucent wisps; positive trims fringes."
+              onchange={(v) => setRef('cutoutStrength', v)}
+            />
+            <SliderControl
+              label="Edge reconstruction"
+              value={refinement.edgeReconstruct}
+              defaultValue={refDefaults.edgeReconstruct}
+              min={0}
+              max={1}
+              step={0.05}
+              display={refinement.edgeReconstruct <= 0.01 ? 'Off' : `${Math.round(refinement.edgeReconstruct * 100)}%`}
+              defaultDisplay={`${Math.round(refDefaults.edgeReconstruct * 100)}%`}
+              hint="Stage-2 Linear Dual-Scale Guided edge reconstruction."
+              onchange={(v) => setRef('edgeReconstruct', v)}
+            />
+            <SliderControl
+              label="Hair & detail protect"
+              value={refinement.detailPreserve}
+              defaultValue={refDefaults.detailPreserve}
+              min={0}
+              max={1}
+              step={0.05}
+              display={`${Math.round(refinement.detailPreserve * 100)}%`}
+              defaultDisplay={`${Math.round(refDefaults.detailPreserve * 100)}%`}
+              hint="Shields fine 1-4px strands from smoothing."
+              onchange={(v) => setRef('detailPreserve', v)}
+            />
+            <SliderControl
+              label="Anti-jag smoothing"
+              value={refinement.antiJag}
+              defaultValue={refDefaults.antiJag}
+              min={0}
+              max={1}
+              step={0.05}
+              display={refinement.antiJag <= 0.01 ? 'Off' : `${Math.round(refinement.antiJag * 100)}%`}
+              defaultDisplay={`${Math.round(refDefaults.antiJag * 100)}%`}
+              hint="SDF contour anti-jag & sub-pixel AA smoothing."
+              onchange={(v) => setRef('antiJag', v)}
+            />
             <SliderControl
               label="Defringe strength"
               value={refinement.defringeStrength}
